@@ -16,6 +16,37 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
+
+def simulation_mode() -> bool:
+    """Simulateur sur Mac (`TMO_SIMULATION=1`, variable d'environnement seulement) : caméra simulée."""
+    return os.environ.get("TMO_SIMULATION") == "1"
+
+
+class SimulatedCamera:
+    """Remplace cv2.VideoCapture en simulation : image fixe « SIMULATION » à 30 i/s, rien n'est filmé."""
+
+    WIDTH, HEIGHT, FPS = 1280, 720, 30.0
+
+    def __init__(self) -> None:
+        self._frame = np.full((self.HEIGHT, self.WIDTH, 3), 40, dtype=np.uint8)
+        cv2.putText(self._frame, "SIMULATION", (380, 380), cv2.FONT_HERSHEY_SIMPLEX, 3, (200, 200, 200), 6)
+
+    def isOpened(self) -> bool:  # noqa: N802 (nom de l'API OpenCV)
+        return True
+
+    def read(self) -> tuple[bool, np.ndarray]:
+        time.sleep(1 / self.FPS)
+        return True, self._frame.copy()
+
+    def get(self, prop: int) -> float:
+        return {cv2.CAP_PROP_FRAME_WIDTH: self.WIDTH, cv2.CAP_PROP_FRAME_HEIGHT: self.HEIGHT, cv2.CAP_PROP_FPS: self.FPS}.get(prop, 0.0)
+
+    def set(self, prop: int, value: float) -> bool:
+        return False
+
+    def release(self) -> None:
+        pass
+
 try:
     from pyzbar.pyzbar import decode as zbar_decode
     from pyzbar.pyzbar import ZBarSymbol
@@ -369,7 +400,9 @@ class Recorder:
 
         self._stop_event.clear()
 
-        if os.name == "nt":
+        if simulation_mode():
+            cap = SimulatedCamera()
+        elif os.name == "nt":
             cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
             if not cap.isOpened():
                 try:

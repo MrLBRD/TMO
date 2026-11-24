@@ -20,6 +20,9 @@ core/
                         fichiers {ID}.mp4/{ID}_N.mp4, réencodage H.264, envoi par morceaux avec reprise, journaux du poste ;
                         jamais pendant un enregistrement (reprise 60 s après). Contrat : spec WCBM
                         notes/specs/tmo-video-a-la-demande-2026-12-14.md §11, vecteurs tests/fixtures/prep-video-hmac-vectors.json
+  product_check.py   — Scan des produits à la préparation : normalisation EAN/UPC, verdicts, validation à la main (logique pure) ;
+                        articles lus par le même canal signé (`/orders/{id}/items`, trace `/orders/{id}/checks`)
+  hotkeys.py         — Touches du mini-clavier Alt+Shift+V (valider) / Alt+Shift+S (suivant), RegisterHotKey hors focus
 chrome_extension/
   background.js      — Service worker MV3 : suit les onglets TMO ouverts, ferme les anciens ;
                         relaie le raccourci global d'impression (chrome.commands) vers l'onglet actif
@@ -136,6 +139,8 @@ Fichier : `%APPDATA%\TMO\config.json` (Windows) / `~/.config/TMO/config.json` (L
 
 Labo : `TMO_VIDEO_DEV=1` autorise `http://localhost:81xx` pour la vidéo à la demande (variable d'environnement seulement).
 
+Simulateur Mac : `TMO_SIMULATION=1` (variable d'environnement seulement) : caméra simulée (`core/recorder.py::SimulatedCamera`, rien n'est filmé), page commande ouverte derrière TMO (`open -g`), Valider/Suivant aussi sur Ctrl+Shift+V/S dans la fenêtre (hors Windows). Lanceur : `~/Downloads/UC/simulateur-preparation-2026-12-17/`.
+
 Toutes les clés sont surchargeables par variables d'environnement `TMO_*`.
 
 # Important Rules
@@ -149,4 +154,5 @@ Toutes les clés sont surchargeables par variables d'environnement `TMO_*`.
 - **Extension Chrome** : installée en mode non-packagé (dossier `chrome_extension/`) — l'utilisateur doit la recharger manuellement après une mise à jour de l'app
 - **Intégrité des mises à jour** : la CI publie `TMO_Setup.exe.sha256` et sa signature ed25519 `TMO_Setup.exe.sha256.sig` (secret `TMO_SIGNING_KEY`) ; `download_update()` refuse tout installateur sans signature valide pour `UPDATE_SIGNING_PUBLIC_KEY` ou dont le SHA256 diffère, télécharge dans un dossier `mkdtemp` ; hôte final (redirections) contrôlé, taille plafonnée. Mise à jour automatique (`prepare_update`, au lancement puis toutes les 24 h, EXE seulement) : installateur lancé au clic « Installer » (refusé pendant un enregistrement) ou à la fermeture, après revérification du hash par `run_installer` Changer de clé = nouvelle clé publique dans `core/updater.py` + nouveau secret, dans la même release
 - **Dépendances épinglées** : `requirements.in` liste les dépendances directes (runtime + build + CI) ; `requirements.txt` est le lock haché généré par `uv pip compile requirements.in --universal --python-version 3.12 --generate-hashes -o requirements.txt`, installé partout avec `pip install --require-hashes -r requirements.txt` ; `pip-audit` bloque la CI ; toutes les actions GitHub sont épinglées par SHA complet
+- **Scan des produits** (`docs/scan-produit-notice.html`) : actif seulement si l'URL du site et la clé du poste sont présentes ; informe sans jamais bloquer la vidéo ni l'impression ; un code de 8 à 14 chiffres pendant un enregistrement est un scan produit, jamais une commande. Alt+Shift+P et Alt+Shift+L restent à l'extension Chrome (RegisterHotKey est exclusif)
 - **QR scanner** : `_qr_available` n'est mis à `False` qu'après `_QR_ERROR_THRESHOLD` (10) exceptions consécutives — un succès remet le compteur à zéro
