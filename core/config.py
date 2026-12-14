@@ -56,6 +56,10 @@ class AppConfig:
     input_mode: str = "camera"
     scanner_serial_port: str = ""
     scanner_serial_baud: int = 9600
+    # Poste associé au site (vidéo de préparation à la demande, core/site_link.py) :
+    # identifiant de clé et secret chiffré par DPAPI, jamais en clair.
+    video_key_id: str = ""
+    video_key_protected: str = ""
 
 
 def _normalize_input_mode(value: object) -> str:
@@ -235,6 +239,9 @@ def load_config() -> tuple[AppConfig, str | None]:
                         cfg.scanner_serial_port = str(data["scanner_serial_port"])
                     except Exception:
                         pass
+                for name in ("video_key_id", "video_key_protected"):
+                    if isinstance(data.get(name), str):
+                        setattr(cfg, name, data[name])
                 if "scanner_serial_baud" in data:
                     try:
                         cfg.scanner_serial_baud = int(data["scanner_serial_baud"])

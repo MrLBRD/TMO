@@ -14,6 +14,12 @@ core/
   config.py          — Chargement/sauvegarde config JSON, surcharge par variables d'env
   logging_setup.py   — RotatingFileHandler (1 MB × 3 backups, tmo.log)
   updater.py         — Mise à jour automatique via GitHub Releases (signature ed25519 du .sha256, puis SHA256 de TMO_Setup.exe)
+  site_link.py       — Client signé TMO → WCBM (`wcbm-tmo/v1`) : HMAC + horodatage croissant, réponses signées vérifiées,
+                        HTTPS seul, jamais de redirection, 1 requête à la fois ≥ 1 s ; secret du poste chiffré par DPAPI
+  video_jobs.py      — Vidéo de préparation à la demande : relève (démarrage puis 2 min, 15 min après 3 échecs),
+                        fichiers {ID}.mp4/{ID}_N.mp4, réencodage H.264, envoi par morceaux avec reprise, journaux du poste ;
+                        jamais pendant un enregistrement (reprise 60 s après). Contrat : spec WCBM
+                        notes/specs/tmo-video-a-la-demande-2026-12-14.md §11, vecteurs tests/fixtures/prep-video-hmac-vectors.json
 chrome_extension/
   background.js      — Service worker MV3 : suit les onglets TMO ouverts, ferme les anciens ;
                         relaie le raccourci global d'impression (chrome.commands) vers l'onglet actif
@@ -126,6 +132,9 @@ Fichier : `%APPDATA%\TMO\config.json` (Windows) / `~/.config/TMO/config.json` (L
 | `input_mode` | `"camera"` | `camera` (scan QR/DataMatrix dans l'image) / `external_scanner_keyboard` (douchette USB en émulation clavier HID — nécessite le focus fenêtre) / `external_scanner_serial` (douchette USB en port COM virtuel, lue en tâche de fond sans focus) |
 | `scanner_serial_port` | `""` | Port COM de la douchette en mode `external_scanner_serial` (ex. `COM5`) |
 | `scanner_serial_baud` | `9600` | Vitesse (baud) du port série de la douchette |
+| `video_key_id` / `video_key_protected` | `""` | Poste associé au site (QR `TMOPAIR:` scanné ou code dans Config) ; secret DPAPI, jamais en clair, jamais envoyé avec les journaux |
+
+Labo : `TMO_VIDEO_DEV=1` autorise `http://localhost:81xx` pour la vidéo à la demande (variable d'environnement seulement).
 
 Toutes les clés sont surchargeables par variables d'environnement `TMO_*`.
 

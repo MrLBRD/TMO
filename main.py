@@ -7,7 +7,9 @@ from ctypes import wintypes
 import os
 from pathlib import Path
 import queue
+import socket
 import subprocess
+import tempfile
 import threading
 import time
 import sys
@@ -35,7 +37,9 @@ from core.storage import (
     parse_qr_value,
     sanitize_order_id,
 )
+from core.site_link import PAIR_QR_PREFIX, SiteError, SiteLink, normalize_pair_code, pair, protect_secret, unprotect_secret
 from core.updater import prepare_update, run_installer
+from core.video_jobs import VideoJobs
 
 import logging
 log = logging.getLogger(__name__)
@@ -90,10 +94,12 @@ class ConfigWindow(ctk.CTkToplevel):
         config: AppConfig,
         on_apply: Callable[[AppConfig], None],
         recorder: "Recorder",
+        on_pair: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(parent)
 
         self._on_apply = on_apply
+        self._on_pair = on_pair
         self._initial_config = config
         self._recorder = recorder
         self._preview_photo: CTkImage | None = None
@@ -308,6 +314,19 @@ class ConfigWindow(ctk.CTkToplevel):
         )
         self.version_label = ctk.CTkLabel(self._scroll, text=f"v{__version__}", anchor="w")
         self.version_label.grid(row=20, column=1, sticky="w", padx=12, pady=6)
+
+        # Association au site (vidéo de préparation à la demande) : code affiché par WCBM
+        ctk.CTkLabel(self._scroll, text="Code d'association").grid(
+            row=21, column=0, sticky="w", padx=12, pady=6
+        )
+        self.pair_entry = ctk.CTkEntry(
+            self._scroll,
+            placeholder_text="Poste associé" if config.video_key_id else "XXXX-XXXX-XXXX",
+        )
+        self.pair_entry.grid(row=21, column=1, sticky="ew", padx=12, pady=6)
+        ctk.CTkButton(self._scroll, text="Associer", width=90, command=self._on_pair_clicked).grid(
+            row=21, column=2, sticky="e", padx=(0, 12), pady=6
+        )
 
         self._refresh_serial_ports(preselect=config.scanner_serial_port)
         self._apply_input_mode_state(config.input_mode)
@@ -578,6 +597,16 @@ class ConfigWindow(ctk.CTkToplevel):
 
     def _on_cancel(self) -> None:
         self.destroy()
+
+    def _on_pair_clicked(self) -> None:
+        code = self.pair_entry.get().strip()
+        if not normalize_pair_code(code):
+            self.error_label.configure(text="Code d'association invalide (XXXX-XXXX-XXXX)")
+            return
+        self.error_label.configure(text="")
+        self.pair_entry.delete(0, "end")
+        if self._on_pair is not None:
+            self._on_pair(code)
 
     def _on_save(self) -> None:
         self.error_label.configure(text="")
@@ -1132,6 +1161,20 @@ class TmoApp(ctk.CTk):
         self._update_installer: str | None = None
         self._update_silent: bool = True  # à la fermeture : sans assistant
 
+        # Voyant de la vidéo à la demande (texte seul, couleur selon l'état)
+        self.video_label = ctk.CTkLabel(bottom, text="", anchor="w", text_color="#9ca3af")
+        self.video_label.grid(row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 12))
+        self._video_events: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._pairing = False
+        self._video_jobs = VideoJobs(
+            link_factory=self._make_site_link,
+            output_dir=lambda: self.recorder.output_dir,
+            app_version=__version__,
+            state_path=log_path().with_name("video_jobs.json"),
+            work_dir=Path(tempfile.gettempdir()) / "tmo-upload",
+            notify=lambda level, text: self._video_events.put(lambda: self._set_video_status(level, text)),
+        )
+
         self._photo: CTkImage | None = None
         self._config_window: ConfigWindow | None = None
         self._disk_check_after_id: str | None = None
@@ -1152,7 +1195,7 @@ class TmoApp(ctk.CTk):
         try:
             self._overlay_window = OverlayWindow(
                 parent=self,
-                on_start=self._start_from_raw,
+                on_start=lambda raw: self._start_from_raw(raw, source="overlay"),
                 on_stop=self._on_stop_clicked,
             )
             self._overlay_window.set_status(self.status_label.cget("text"))
@@ -1165,6 +1208,7 @@ class TmoApp(ctk.CTk):
         self.after(20, self._poll_serial_scanner)
         if getattr(sys, "frozen", False):  # pas en développement (python main.py)
             self.after(5000, self._auto_update_check)
+        self.after(3000, self._video_jobs.start)
 
     def _set_status(self, text: str) -> None:
         self.status_label.configure(text=text)
@@ -1260,6 +1304,12 @@ class TmoApp(ctk.CTk):
         except queue.Empty:
             pass
 
+        try:
+            while True:
+                self._video_events.get_nowait()()
+        except queue.Empty:
+            pass
+
         self._check_dead_man_switch()
 
         if not self._closing:
@@ -1267,6 +1317,7 @@ class TmoApp(ctk.CTk):
 
     def _handle_event(self, ev: RecorderEvent) -> None:
         if ev.type == "recording_started" and ev.order_id:
+            self._video_jobs.notify_recording(True)  # le travail vidéo s'arrête tout de suite
             self._dms_last_reset = time.time()
             self._dismiss_dms_dialog()
             self._set_status(f"Enregistrement en cours : {ev.order_id}")
@@ -1274,6 +1325,7 @@ class TmoApp(ctk.CTk):
             self._open_order_modal(ev.order_id, ev.carrier_code)
 
         elif ev.type == "recording_stopped" and ev.order_id:
+            self._video_jobs.notify_recording(False)
             self._dismiss_dms_dialog()
             self._set_status(self._ready_status_text())
 
@@ -1294,6 +1346,9 @@ class TmoApp(ctk.CTk):
         elif ev.type == "qr_detected":
             raw = (ev.message or "").strip()
             if not raw:
+                return
+            if raw.upper().startswith(PAIR_QR_PREFIX):
+                self._pair_station(raw)
                 return
             if ev.order_id:
                 self._set_qr_debug(f"QR: {raw} -> {ev.order_id}")
@@ -1351,7 +1406,7 @@ class TmoApp(ctk.CTk):
 
     def _dms_on_stop(self) -> None:
         self._dms_dialog = None
-        self.recorder.stop_recording(wait=False)
+        self.recorder.stop_recording(wait=False, reason="dms")
 
     def _dismiss_dms_dialog(self) -> None:
         if self._dms_dialog is not None:
@@ -1362,8 +1417,11 @@ class TmoApp(ctk.CTk):
                 pass
             self._dms_dialog = None
 
-    def _start_from_raw(self, raw: str) -> None:
+    def _start_from_raw(self, raw: str, source: str = "scan_keyboard") -> None:
         raw = str(raw or "").strip()
+        if raw.upper().startswith(PAIR_QR_PREFIX):
+            self._pair_station(raw)
+            return
         parsed = parse_qr_value(raw)
         if parsed is not None:
             safe_id, carrier_code = parsed
@@ -1392,9 +1450,9 @@ class TmoApp(ctk.CTk):
             return
 
         if current is not None:
-            self.recorder.stop_recording(wait=False)
+            self.recorder.stop_recording(wait=False, reason=source)
 
-        self.recorder.start_recording(safe_id, carrier_code=carrier_code)
+        self.recorder.start_recording(safe_id, carrier_code=carrier_code, source=source)
 
     def _on_start_clicked(self) -> None:
         raw = self.manual_entry.get()
@@ -1449,7 +1507,7 @@ class TmoApp(ctk.CTk):
                 while True:
                     raw = scanner.lines.get_nowait()
                     if raw:
-                        self._start_from_raw(raw)
+                        self._start_from_raw(raw, source="scan_serial")
             except queue.Empty:
                 pass
 
@@ -1469,6 +1527,7 @@ class TmoApp(ctk.CTk):
             config=self.config,
             on_apply=self._apply_config,
             recorder=self.recorder,
+            on_pair=self._pair_station,
         )
         try:
             self._config_window.lift()
@@ -1478,6 +1537,9 @@ class TmoApp(ctk.CTk):
 
     def _apply_config(self, cfg: AppConfig) -> None:
         previous = self.config
+        # La clé du poste ne se règle pas ici (association) : toujours celle en mémoire.
+        cfg.video_key_id = previous.video_key_id
+        cfg.video_key_protected = previous.video_key_protected
         save_config(cfg)
 
         self.config = cfg
@@ -1505,7 +1567,7 @@ class TmoApp(ctk.CTk):
         if camera_changed:
             # Camera index/flip changed → full restart required.
             try:
-                self.recorder.stop()
+                self.recorder.stop(reason="config")
             except Exception:
                 pass
 
@@ -1540,6 +1602,72 @@ class TmoApp(ctk.CTk):
             pass
         self._set_status(self._ready_status_text())
         self._update_disk_label()
+        self._video_jobs.reset()
+
+    def _set_video_status(self, level: str, text: str) -> None:
+        colors = {"ok": "#10b981", "info": "#9ca3af", "warn": "#f59e0b", "error": "#ef4444"}
+        self.video_label.configure(text=text, text_color=colors.get(level, "#9ca3af"))
+
+    def _make_site_link(self) -> SiteLink | None:
+        """Appelé par le thread vidéo. None : poste pas (ou plus) associé."""
+        cfg = self.config
+        if not cfg.video_key_id or not cfg.video_key_protected:
+            return None
+        try:
+            secret_hex = unprotect_secret(cfg.video_key_protected)
+        except (ValueError, OSError) as e:
+            log.error("video_key_unreadable error=%s", e)
+            return None
+        return SiteLink(cfg.site_url, cfg.video_key_id, secret_hex, __version__, dev=_video_dev_mode())
+
+    def _pair_station(self, raw: str) -> None:
+        code = normalize_pair_code(raw)
+        if code is None:
+            self._set_video_status("warn", "Vidéo : code d'association invalide")
+            return
+        if self._pairing:
+            return
+        self._pairing = True
+        self._set_video_status("info", "Vidéo : association en cours…")
+        site_url = self.config.site_url
+
+        def _work() -> None:
+            try:
+                key_id, secret_hex, _poll = pair(
+                    site_url, code, socket.gethostname(), __version__, dev=_video_dev_mode()
+                )
+                protected = protect_secret(secret_hex)
+                self._video_events.put(lambda: self._on_paired(key_id, protected))
+            except SiteError as e:
+                log.warning("video_pair_failed kind=%s status=%s code=%s", e.kind, e.status, e.code)
+                if e.status in (400, 403):
+                    text = "Vidéo : code refusé ou expiré"
+                elif e.kind == "config":
+                    text = f"Vidéo : {e}"
+                else:
+                    text = "Vidéo : association impossible, site injoignable"
+                self._video_events.put(lambda: self._on_pair_failed(text))
+            except Exception as e:
+                log.error("video_pair_failed error=%s", e)
+                self._video_events.put(lambda: self._on_pair_failed("Vidéo : association impossible"))
+
+        threading.Thread(target=_work, name="tmo_video_pair", daemon=True).start()
+
+    def _on_paired(self, key_id: str, protected: str) -> None:
+        self._pairing = False
+        self.config.video_key_id = key_id
+        self.config.video_key_protected = protected
+        try:
+            save_config(self.config)
+        except OSError as e:
+            log.error("video_pair_save_failed error=%s", e)
+        log.info("video_paired key_id=%s", key_id)
+        self._set_video_status("ok", "Vidéo : poste associé au site")
+        self._video_jobs.reset()
+
+    def _on_pair_failed(self, text: str) -> None:
+        self._pairing = False
+        self._set_video_status("warn", text)
 
     def _auto_update_check(self) -> None:
         """Au lancement puis une fois par jour, tant qu'aucune mise à jour n'attend."""
@@ -1574,10 +1702,11 @@ class TmoApp(ctk.CTk):
         self._on_close()
 
     def _on_stop_clicked(self) -> None:
-        self.recorder.stop_recording(wait=False)
+        self.recorder.stop_recording(wait=False, reason="stop_button")
 
     def _on_close(self) -> None:
         self._closing = True
+        self._video_jobs.stop()
         try:
             if self._disk_check_after_id is not None:
                 try:
@@ -1622,6 +1751,11 @@ class TmoApp(ctk.CTk):
                 self.after(0, lambda: self._set_qr_debug(f"Ouverture navigateur échouée pour {url}"))
 
         threading.Thread(target=_open_browser, name="tmo_browser", daemon=True).start()
+
+
+def _video_dev_mode() -> bool:
+    """Labo : http://localhost:81xx accepté seulement avec TMO_VIDEO_DEV=1 (jamais par config.json)."""
+    return os.environ.get("TMO_VIDEO_DEV") == "1"
 
 
 def _show_config_error_notice(parent: ctk.CTk, message: str) -> None:
