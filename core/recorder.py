@@ -455,13 +455,13 @@ class Recorder:
         )
         self._capture_thread.start()
 
-    def stop(self) -> None:
+    def stop(self, reason: str = "close") -> None:
         self._stop_event.set()
 
         if self._capture_thread is not None:
             self._capture_thread.join(timeout=2)
 
-        self.stop_recording(wait=True)
+        self.stop_recording(wait=True, reason=reason)
 
         if self._capture is not None:
             self._capture.release()
@@ -469,7 +469,8 @@ class Recorder:
         self._capture_thread = None
         self._capture = None
 
-    def stop_recording(self, wait: bool = False, drop_tail: bool = False) -> None:
+    def stop_recording(self, wait: bool = False, drop_tail: bool = False, reason: str = "unknown") -> None:
+        # reason : journal seulement (scan_camera, scan_keyboard, scan_serial, overlay, stop_button, dms, close, config)
         with self._recording_lock:
             order_id = self._recording_order_id
             path = self._recording_path
@@ -497,7 +498,7 @@ class Recorder:
             t.join(timeout=5)
 
         if order_id:
-            log.info("recording_stopped order_id=%s path=%s", order_id, path)
+            log.info("recording_stopped order_id=%s path=%s reason=%s", order_id, path, reason)
             self.events.put(
                 RecorderEvent(
                     type="recording_stopped",
@@ -506,7 +507,7 @@ class Recorder:
                 )
             )
 
-    def start_recording(self, order_id: str, carrier_code: str | None = None) -> None:
+    def start_recording(self, order_id: str, carrier_code: str | None = None, source: str = "unknown") -> None:
         safe_id = sanitize_order_id(order_id)
 
         frame_size = self._frame_size
@@ -551,7 +552,9 @@ class Recorder:
         t.start()
         self._beep()
 
-        log.info("recording_started order_id=%s carrier_code=%s path=%s", safe_id, carrier_code, path)
+        log.info(
+            "recording_started order_id=%s carrier_code=%s path=%s source=%s", safe_id, carrier_code, path, source
+        )
         self.events.put(
             RecorderEvent(
                 type="recording_started",
@@ -794,9 +797,9 @@ class Recorder:
             return
 
         if current is not None:
-            self.stop_recording(wait=False, drop_tail=True)
+            self.stop_recording(wait=False, drop_tail=True, reason="scan_camera")
 
-        self.start_recording(safe_id, carrier_code=carrier_code)
+        self.start_recording(safe_id, carrier_code=carrier_code, source="scan_camera")
 
     def _scan_roi_bounds(self, frame: np.ndarray) -> tuple[int, int, int, int]:
         h, w = frame.shape[:2]
