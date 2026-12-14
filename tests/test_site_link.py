@@ -247,3 +247,23 @@ def test_dpapi_roundtrip():
     stored = site_link.protect_secret(SECRET_HEX)
     assert stored.startswith("dpapi:") and SECRET_HEX not in stored
     assert site_link.unprotect_secret(stored) == SECRET_HEX
+
+
+def test_pair_https_required_code_kept():
+    session, _ = _pair_session(403, {"code": "https_required", "message": "HTTPS"})
+    with pytest.raises(SiteError) as e:
+        site_link.pair(SITE, "AB12-CD34-EF56", "P", "9.9.9", session=session)
+    assert (e.value.status, e.value.code, e.value.signed) == (403, "https_required", False)
+
+
+def test_uppercase_key_id_refused():
+    with pytest.raises(SiteError):
+        site_link.SiteLink(SITE, "K3Y1D0X9", SECRET_HEX, "9.9.9")
+
+
+def test_signed_error_marked_signed():
+    site = FakeSite()
+    site.fail["/poll"] = (404, {"code": "not_found"})
+    with pytest.raises(SiteError) as e:
+        make_link(site).post_json("/poll", {})
+    assert e.value.signed and e.value.code == "not_found"

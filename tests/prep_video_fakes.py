@@ -102,6 +102,8 @@ class FakeSite:
             return 200, {"status": "ready"}
         if tail.endswith("/result"):
             self.results.append(json.loads(data))
+            if "error" in self.results[-1]:  # la demande revient en attente (§11.4)
+                return 200, {"status": "pending"}
             for r in self.requests:
                 r["resume"] = []
             self.requests = []

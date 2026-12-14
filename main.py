@@ -1640,7 +1640,9 @@ class TmoApp(ctk.CTk):
                 self._video_events.put(lambda: self._on_paired(key_id, protected))
             except SiteError as e:
                 log.warning("video_pair_failed kind=%s status=%s code=%s", e.kind, e.status, e.code)
-                if e.status in (400, 403):
+                if e.code == "https_required":
+                    text = "Vidéo : le site exige une adresse https://"
+                elif e.status in (400, 403):
                     text = "Vidéo : code refusé ou expiré"
                 elif e.kind == "config":
                     text = f"Vidéo : {e}"

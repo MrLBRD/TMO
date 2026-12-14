@@ -30,7 +30,7 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 TIMEOUT = (10, 60)
 DEV_HOSTS = ("localhost", "127.0.0.1")
 
-KEY_ID_RE = re.compile(r"^[A-Za-z0-9]{8}$")
+KEY_ID_RE = re.compile(r"^[a-z0-9]{8}$")
 SECRET_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 PAIR_CODE_RE = re.compile(r"^([A-Z0-9]{4})-?([A-Z0-9]{4})-?([A-Z0-9]{4})$")
 PAIR_QR_PREFIX = "TMOPAIR:"
@@ -49,8 +49,10 @@ class SiteError(Exception):
         status: int | None = None,
         code: str | None = None,
         server_time: int | None = None,
+        signed: bool = False,
     ) -> None:
         super().__init__(message)
+        self.signed = signed  # erreur signée par le site (§11.2) : seule celle-là déclenche une action
         self.kind = kind
         self.status = status
         self.code = code
@@ -243,7 +245,7 @@ class SiteLink:
             if not isinstance(data, dict):
                 raise SiteError("http", "réponse du site illisible", status=status)
             return data
-        raise _http_error(status, data)
+        raise _http_error(status, data, signed)
 
 
 def pair(
@@ -325,7 +327,7 @@ def _json_or_empty(body: bytes) -> Any:
         return {}
 
 
-def _http_error(status: int, data: Any) -> SiteError:
+def _http_error(status: int, data: Any, signed: bool = False) -> SiteError:
     data = data if isinstance(data, dict) else {}
     code = data.get("code")
     server_time: int | None = None
@@ -333,4 +335,7 @@ def _http_error(status: int, data: Any) -> SiteError:
         server_time = int(data["server_time"]) if "server_time" in data else None
     except (TypeError, ValueError):
         server_time = None
-    return SiteError("http", f"HTTP {status}", status=status, code=str(code) if code else None, server_time=server_time)
+    return SiteError(
+        "http", f"HTTP {status}", status=status, code=str(code)[:40] if code else None,
+        server_time=server_time, signed=signed,
+    )

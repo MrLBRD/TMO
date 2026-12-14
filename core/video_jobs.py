@@ -49,8 +49,9 @@ STATE_KEEP_S = 7 * 24 * 3600
 LOGS_MAX_BYTES = 5 * 1024 * 1024
 LOG_NAMES = ("tmo.log", "tmo.log.1", "tmo.log.2", "tmo.log.3")
 SENSITIVE_KEY_RE = re.compile(r"key|secret|token|password|passwd|signature|authorization|protected", re.I)
+# Même règle que le site (§11.4) : après le mot et « : » ou « = », tout jusqu'à la fin de la ligne.
 SENSITIVE_LINE_RE = re.compile(
-    r"(?i)(x-tmo-signature|x-wcbm-signature|x-tmo-key|secret|api_key|password|token|authorization)([\"':= ]+)[^\s\"',]+"
+    r"(?i)(x-tmo-key|video_key\w*|secret|api_key|password|passwd|token|signature|authorization)\s*[:=][^\n]*"
 )
 
 
@@ -421,14 +422,22 @@ class VideoJobs:
                     self._save_state(state)
                 found += 1
         except SiteError as e:
-            if e.status in (409, 413, 422, 507):
+            if e.signed and e.status in (400, 409, 413, 422, 507):
                 try:
-                    link.post_json(f"/requests/{request_id}/result", {"found": found, "error": f"HTTP {e.status}"})
+                    link.post_json(
+                        f"/requests/{request_id}/result",
+                        {"found": found, "error": f"{e.code or 'erreur'} (HTTP {e.status})"},
+                    )
                 except SiteError:
                     pass
             raise
         self._check()
-        link.post_json(f"/requests/{request_id}/result", {"found": found})
+        try:
+            link.post_json(f"/requests/{request_id}/result", {"found": found})
+        except SiteError as e:
+            # Demande déjà close, ou ce poste a déjà répondu (§11.3) : rien à refaire.
+            if not (e.signed and e.code == "request_closed"):
+                raise
         state["done"].pop(request_id, None)
         self._save_state(state)
         if found:
@@ -527,7 +536,7 @@ class VideoJobs:
         try:
             link.post_json(f"/videos/{entry_id}/complete", {})
         except SiteError as e:
-            if e.status == 422:  # fichier rejeté et effacé par le site : on repartira de zéro
+            if e.signed and e.code in ("file_hash_mismatch", "not_mp4"):  # fichier effacé par le site : init à refaire
                 videos.pop(entry_id, None)
                 self._discard(entry)
                 self._save_state(state)
@@ -604,7 +613,7 @@ def build_logs_payload(log_file: Path, config_file: Path, limit: int = LOGS_MAX_
                 text = f.read().decode("utf-8", errors="replace")
         except OSError:
             continue
-        files.append({"name": name, "content": SENSITIVE_LINE_RE.sub(r"\1\2***", text.replace("\x00", ""))})
+        files.append({"name": name, "content": SENSITIVE_LINE_RE.sub(r"\1=***", text.replace("\x00", ""))})
     try:
         cfg = redact_config(json.loads(config_file.read_text(encoding="utf-8")))
     except (OSError, ValueError):

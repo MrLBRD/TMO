@@ -360,3 +360,56 @@ def test_recording_logs_source_and_stop_reason(tmp_path, caplog):
     assert any("recording_started order_id=67890" in m and m.endswith("source=scan_camera") for m in lines)
     assert any("recording_stopped order_id=67890" in m and m.endswith("reason=stop_button") for m in lines)
     assert any("recording_stopped order_id=11111" in m and m.endswith("reason=close") for m in lines)
+
+
+# ---------------------------------------------------------------------------
+# Contrat figé §11 (codes d'erreur)
+# ---------------------------------------------------------------------------
+
+def test_result_request_closed_is_not_a_failure(env):
+    jobs, site, _, _, tmp = env
+    site.fail["/result"] = (409, {"code": "request_closed"})
+    jobs.run_once()
+    assert jobs.failures == 0
+    assert json.loads((tmp / "state.json").read_text())["done"] == {}
+
+
+def test_signed_request_error_reported_once(env):
+    jobs, site, _, _, _ = env
+    site.fail["/videos"] = (507, {"code": "quota_full"})
+    jobs.run_once()
+    assert site.results == [{"found": 0, "error": "quota_full (HTTP 507)"}] and jobs.failures == 1
+
+
+def test_unsigned_error_triggers_nothing(env):
+    jobs, site, _, _, _ = env
+    original = site._reply
+
+    def unsigned_on_init(ts, status, body, headers=None):
+        resp = original(ts, status, body, headers)
+        if status == 507:
+            resp.headers.pop("X-WCBM-Signature")
+        return resp
+
+    site._reply = unsigned_on_init
+    site.fail["/videos"] = (507, {"code": "quota_full"})
+    jobs.run_once()
+    assert site.results == [] and site.routes()[-1].endswith("/videos")
+
+
+def test_rejected_file_reinitialised_next_cycle(env):
+    jobs, site, _, _, tmp = env
+    site.fail["/complete"] = (422, {"code": "file_hash_mismatch"})
+    jobs.run_once()
+    assert json.loads((tmp / "state.json").read_text())["videos"] == {}
+    assert list((tmp / "work").iterdir()) == []
+    jobs.run_once()
+    assert len(site.inits) == 2 and site.results[-1] == {"found": 1}
+
+
+def test_log_lines_redacted_to_end_of_line(tmp_path):
+    log_file, config_file = _write_logs(tmp_path)
+    log_file.write_text("a video_key_protected: dpapi:XYZ fin\nb token=ABC DEF\nprep_video_error kind=signature status=401\n")
+    content = build_logs_payload(log_file, config_file)["files"][0]["content"]
+    assert "XYZ" not in content and "fin" not in content and "DEF" not in content
+    assert "kind=signature status=401" in content
