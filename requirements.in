@@ -1,7 +1,7 @@
 # Dépendances directes — source du lock requirements.txt (hachés).
 # Régénérer : voir l'en-tête de requirements.txt (uv pip compile).
 numpy>=2.5.4,<3
-opencv-python==5.0.0.93
+opencv-python==5.1.0.95
 pyzbar==0.1.9
 pylibdmtx==0.1.10
 customtkinter==6.0.0
