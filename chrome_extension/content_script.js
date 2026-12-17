@@ -82,6 +82,9 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   if (request && request.action === "tmo-print-request") {
     dispatchPrintRequest(request.source || "global_shortcut");
     sendResponse({ status: "ACK" });
+  } else if (request && request.action === "tmo-count-request") {
+    window.dispatchEvent(new CustomEvent("tmo-count-request"));
+    sendResponse({ status: "ACK" });
   } else if (request && request.action === "tmo-open-order") {
     return relayOpenOrder(request.orderId, sendResponse);
   }

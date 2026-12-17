@@ -1,5 +1,12 @@
 # Changelog TMO
 
+## [1.5.1] - 2026-12-17
+
+### Ajouté
+
+- Bip d'alerte au poste quand le site juge un article bipé mauvais (mauvaise taille, hors commande) ; le détail reste sur la page du site.
+- Extension Chrome : raccourci global « Compté » (Ctrl+Maj+9 par défaut, pour une touche du mini-clavier) qui compte l'article sans code-barres dans la fenêtre « Vérification de commande », sans lui prendre le focus.
+
 ## [1.5.0] - 2026-12-17
 
 ### Ajouté

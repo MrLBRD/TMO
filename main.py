@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
@@ -1706,7 +1706,20 @@ class TmoApp(ctk.CTk):
         order_id = self.recorder.recording_order_id
         if order_id:
             log.info("product_scan order_id=%s code=%s", order_id, raw)
-            self._check_sender.submit(site_client.post_scan, self._make_site_link(), order_id, raw)
+            self._check_sender.submit(site_client.post_scan, self._make_site_link(), order_id, raw).add_done_callback(
+                self._on_scan_verdict
+            )
+
+    @staticmethod
+    def _on_scan_verdict(fut) -> None:
+        """Mauvais article bipé : bip d'alerte au poste, le détail est sur la page du site."""
+        if fut.cancelled() or fut.exception() is not None or fut.result() not in site_client.BAD_VERDICTS:
+            return
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+        except Exception:
+            print("\a", end="", flush=True)
 
     def _on_config_clicked(self) -> None:
         if self._config_window is not None and self._config_window.winfo_exists():

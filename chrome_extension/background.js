@@ -310,6 +310,19 @@ chrome.commands.onCommand.addListener(async (cmd) => {
   }
 });
 
+// Touche « Compté » du mini-clavier : relayée à la fenêtre de vérification sans lui donner
+// le focus, la douchette doit rester sur TMO pendant la préparation.
+chrome.commands.onCommand.addListener(async (cmd) => {
+  if (cmd !== "trigger-count-global") return;
+  const target = await findPrintTarget();
+  if (!target || target.id === undefined) return;
+  try {
+    await chrome.tabs.sendMessage(target.id, { action: "tmo-count-request" });
+  } catch (err) {
+    console.warn("[TMO] Échec envoi « Compté » :", err);
+  }
+});
+
 // Au démarrage de Chrome, les tab IDs repartent de zéro : le tracking de la
 // session précédente ne correspond plus à rien (voire à d'autres onglets).
 chrome.runtime.onStartup.addListener(() => serialized(async () => {
