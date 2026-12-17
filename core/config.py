@@ -60,6 +60,22 @@ class AppConfig:
     # identifiant de clé et secret chiffré par DPAPI, jamais en clair.
     video_key_id: str = ""
     video_key_protected: str = ""
+    # Hauteur d'image par caméra : 0 = auto (1080p si la caméra le tient en MJPEG à 30 i/s, sinon 720p).
+    camera_height: int = 0
+    # 2e caméra (vue d'ensemble, filme seulement) : -1 = aucune.
+    camera2_index: int = -1
+    camera2_height: int = 0
+
+
+VALID_HEIGHTS = (0, 720, 1080)
+
+
+def _normalize_height(value: object) -> int:
+    try:
+        h = int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return 0
+    return h if h in VALID_HEIGHTS else 0
 
 
 def _normalize_input_mode(value: object) -> str:
@@ -175,6 +191,18 @@ def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
         except ValueError:
             pass
 
+    camera2_index = os.environ.get("TMO_CAMERA2_INDEX")
+    if camera2_index is not None and camera2_index.strip() != "":
+        try:
+            cfg.camera2_index = max(-1, int(camera2_index))
+        except ValueError:
+            pass
+
+    for name in ("camera_height", "camera2_height"):
+        value = os.environ.get("TMO_" + name.upper())
+        if value is not None and value.strip() != "":
+            setattr(cfg, name, _normalize_height(value))
+
     return cfg
 
 
@@ -239,6 +267,14 @@ def load_config() -> tuple[AppConfig, str | None]:
                         cfg.scanner_serial_port = str(data["scanner_serial_port"])
                     except Exception:
                         pass
+                if "camera2_index" in data:
+                    try:
+                        cfg.camera2_index = max(-1, int(data["camera2_index"]))
+                    except Exception:
+                        pass
+                for name in ("camera_height", "camera2_height"):
+                    if name in data:
+                        setattr(cfg, name, _normalize_height(data[name]))
                 for name in ("video_key_id", "video_key_protected"):
                     if isinstance(data.get(name), str):
                         setattr(cfg, name, data[name])

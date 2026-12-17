@@ -106,8 +106,9 @@ class TestPrepareVideo:
         assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 15
         cap.release()
 
-    def test_out_size_caps_at_720p(self):
-        assert video_jobs._out_size(1920, 1080) == (1280, 720)
+    def test_out_size_keeps_1080p_and_caps_above(self):
+        assert video_jobs._out_size(2560, 1440) == (1920, 1080)
+        assert video_jobs._out_size(1920, 1080) == (1920, 1080)
         assert video_jobs._out_size(1280, 720) == (1280, 720)
 
     def test_encoding_stops_when_recording_starts(self, tmp_path):
