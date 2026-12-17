@@ -182,7 +182,9 @@ def normalize_pair_code(raw: str) -> str | None:
 # Client
 # ---------------------------------------------------------------------------
 
-_throttle_lock = threading.Lock()
+# RLock : `_send` le tient de l'horodatage à la réponse (deux threads, vidéo et scan produit,
+# ne doivent jamais envoyer leurs horodatages dans le désordre : le site y verrait un rejeu).
+_throttle_lock = threading.RLock()
 _last_request_at = [float("-inf")]
 
 
@@ -223,20 +225,21 @@ class SiteLink:
 
     def _send(self, route: str, body: bytes, content_type: str) -> dict[str, Any]:
         route = NAMESPACE + route
-        ts = max(self.wall_ms(), self._last_ts + 1)  # strictement croissant (anti-rejeu côté site)
-        self._last_ts = ts
-        content_sha, signature = sign_request(self._key, "POST", route, ts, body)
-        headers = {
-            "Content-Type": content_type,
-            "User-Agent": self.user_agent,
-            "X-TMO-Key": self.key_id,
-            "X-TMO-Timestamp": str(ts),
-            "X-TMO-Content-SHA256": content_sha,
-            "X-TMO-Signature": signature,
-        }
-        status, resp_body, resp_headers = _post(
-            self.session, self.base + "/wp-json" + route, body, headers, self.min_interval, self.clock, self.sleep
-        )
+        with _throttle_lock:
+            ts = max(self.wall_ms(), self._last_ts + 1)  # strictement croissant (anti-rejeu côté site)
+            self._last_ts = ts
+            content_sha, signature = sign_request(self._key, "POST", route, ts, body)
+            headers = {
+                "Content-Type": content_type,
+                "User-Agent": self.user_agent,
+                "X-TMO-Key": self.key_id,
+                "X-TMO-Timestamp": str(ts),
+                "X-TMO-Content-SHA256": content_sha,
+                "X-TMO-Signature": signature,
+            }
+            status, resp_body, resp_headers = _post(
+                self.session, self.base + "/wp-json" + route, body, headers, self.min_interval, self.clock, self.sleep
+            )
         signed = verify_response(self._key, ts, resp_body, resp_headers.get("X-WCBM-Signature"))
         data = _json_or_empty(resp_body)
         if 200 <= status < 300:

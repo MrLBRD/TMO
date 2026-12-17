@@ -2,6 +2,7 @@ from __future__ import annotations
 
 __version__ = "1.4.0"
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 import os
@@ -24,9 +25,11 @@ from PIL import Image
 from customtkinter import CTkImage
 import cv2
 
+from core import site_client
 from core.config import AppConfig, load_config, log_path, save_config, resolve_output_dir, set_last_run_version
+from core.product_check import is_product_code
 from core.logging_setup import setup_logging
-from core.recorder import Recorder, RecorderEvent, list_cameras
+from core.recorder import Recorder, RecorderEvent, list_cameras, simulation_mode
 from core.serial_scanner import SerialScanner, list_serial_ports
 from core.storage import (
     clean_old_videos,
@@ -1089,8 +1092,9 @@ class TmoApp(ctk.CTk):
         self.config = config
         self.site_url = config.site_url.strip() or None
 
-        self.title("TMO")
-        self.geometry("1024x720")
+        self.title("TMO (SIMULATION, labo)" if simulation_mode() else "TMO")
+        # Simulateur : TMO en bas à gauche, la table de préparation virtuelle à droite.
+        self.geometry("460x500+20+470" if simulation_mode() else "1024x720")
         self.after(150, self._bring_to_front)
 
         self.grid_rowconfigure(0, weight=1)
@@ -1185,6 +1189,10 @@ class TmoApp(ctk.CTk):
         self._serial_scanner: SerialScanner | None = None
         self._start_serial_scanner(config)
 
+        # Scan des produits : chaque bip part au site (un envoi à la fois, dans l'ordre) ; le verdict
+        # s'affiche dans la fenêtre « Vérification de commande », jamais dans TMO.
+        self._check_sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tmo_product_check")
+
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._set_status(self._ready_status_text())
@@ -1201,6 +1209,8 @@ class TmoApp(ctk.CTk):
             self._overlay_window.set_status(self.status_label.cget("text"))
         except Exception:
             self._overlay_window = None
+
+        self._sim_table = self._open_sim_table()
 
         self.after(10, self._update_frame)
         self.after(100, self._poll_events)
@@ -1323,6 +1333,7 @@ class TmoApp(ctk.CTk):
             self._set_status(f"Enregistrement en cours : {ev.order_id}")
             self.update_idletasks()
             self._open_order_modal(ev.order_id, ev.carrier_code)
+            self._start_product_check(ev.order_id)
 
         elif ev.type == "recording_stopped" and ev.order_id:
             self._video_jobs.notify_recording(False)
@@ -1357,7 +1368,7 @@ class TmoApp(ctk.CTk):
 
     def _ready_status_text(self) -> str:
         if self.config.input_mode == "external_scanner_keyboard":
-            return "Prêt (douchette clavier — caméra en film uniquement)"
+            return "Prêt : douchette clavier, caméra qui filme"
         if self.config.input_mode == "external_scanner_serial":
             if self._serial_scanner is not None:
                 return f"Prêt (douchette série sur {self.config.scanner_serial_port})"
@@ -1423,6 +1434,12 @@ class TmoApp(ctk.CTk):
             self._pair_station(raw)
             return
         parsed = parse_qr_value(raw)
+        # Pendant une préparation contrôlée, un code d'article (8 à 14 chiffres, sans
+        # préfixe ticket) est un scan produit : jamais une nouvelle commande ni la boîte
+        # « Code sans préfixe ».
+        if parsed is None and self.recorder.is_recording and self._product_check_enabled() and is_product_code(raw):
+            self._on_product_scan(raw)
+            return
         if parsed is not None:
             safe_id, carrier_code = parsed
         else:
@@ -1512,6 +1529,43 @@ class TmoApp(ctk.CTk):
                 pass
 
         self.after(20, self._poll_serial_scanner)
+
+    # --- Scan des produits : TMO transmet, le site juge et affiche ------------------
+    # Informe sans bloquer : une panne du site est notée dans tmo.log, la vidéo et
+    # l'impression continuent comme avant.
+
+    def _open_sim_table(self):
+        """Simulateur Mac seulement (TMO_SIMULATION=1 et scénario fourni par le lanceur)."""
+        path = os.environ.get("TMO_SIM_SCENARIO", "")
+        if not simulation_mode() or not path:
+            return None
+        try:
+            from core.sim_table import SimTable, load_scenario
+
+            return SimTable(
+                self,
+                load_scenario(path),
+                scan=self._start_from_raw,
+                recording_order=lambda: self.recorder.recording_order_id,
+                site_url=self.site_url or "",
+            )
+        except Exception as e:
+            log.error("sim_table_failed error=%s", e)
+            return None
+
+    def _product_check_enabled(self) -> bool:
+        return bool(self.site_url and self.config.video_key_id and self.config.video_key_protected)
+
+    def _start_product_check(self, order_id: str) -> None:
+        """Ticket scanné : nouvelle préparation, compteurs du site à zéro."""
+        if self._product_check_enabled():
+            self._check_sender.submit(site_client.start, self._make_site_link(), order_id)
+
+    def _on_product_scan(self, raw: str) -> None:
+        order_id = self.recorder.recording_order_id
+        if order_id:
+            log.info("product_scan order_id=%s code=%s", order_id, raw)
+            self._check_sender.submit(site_client.post_scan, self._make_site_link(), order_id, raw)
 
     def _on_config_clicked(self) -> None:
         if self._config_window is not None and self._config_window.winfo_exists():
@@ -1717,6 +1771,7 @@ class TmoApp(ctk.CTk):
                     pass
             self.recorder.stop()
             self._stop_serial_scanner()
+            self._check_sender.shutdown(wait=False, cancel_futures=True)
             # Enregistrement arrêté : jamais d'installation pendant une préparation.
             if self._update_installer:
                 ok, error = run_installer(self._update_installer, silent=self._update_silent)
@@ -1743,7 +1798,10 @@ class TmoApp(ctk.CTk):
         def _open_browser() -> None:
             try:
                 chrome_path = _get_chrome_path()  # Use cached path for performance
-                if chrome_path:
+                if simulation_mode() and sys.platform == "darwin":
+                    # Simulateur Mac : page ouverte derrière TMO, la « douchette » (clavier) garde le focus.
+                    subprocess.Popen(["open", "-g", url])
+                elif chrome_path:
                     # Launch Chrome directly — no per-call webbrowser.register.
                     # Opens a new tab in the running instance if one exists.
                     subprocess.Popen([chrome_path, url])

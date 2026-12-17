@@ -307,3 +307,16 @@ class TestDmtxThrottling:
             recorder._scan_and_handle(self._frame())
 
         assert recorder._last_scan_value == "482913"
+
+
+def test_simulated_camera_only_with_the_environment_variable(monkeypatch):
+    from core import recorder
+
+    monkeypatch.delenv("TMO_SIMULATION", raising=False)
+    assert recorder.simulation_mode() is False
+    monkeypatch.setenv("TMO_SIMULATION", "1")
+    assert recorder.simulation_mode() is True
+    cam = recorder.SimulatedCamera()
+    ok, frame = cam.read()
+    assert cam.isOpened() and ok and frame.shape == (720, 1280, 3)
+    assert cam.get(recorder.cv2.CAP_PROP_FPS) == 30.0
