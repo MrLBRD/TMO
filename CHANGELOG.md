@@ -1,6 +1,6 @@
 # Changelog TMO
 
-## [Non publié]
+## [1.5.0] - 2026-12-17
 
 ### Ajouté
 
