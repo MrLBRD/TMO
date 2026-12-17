@@ -3,7 +3,8 @@
 Remplace le papier et la douchette : pour chaque commande du scénario, le ticket imprimé et
 les articles posés sur la table (avec des pièges : mauvaise taille, article d'une autre
 commande). Un clic = la douchette bipe ce code dans TMO, par le même chemin que la douchette
-clavier (`TmoApp._start_from_raw`). Jamais chargé sur le poste Windows.
+clavier (`TmoApp._start_from_raw`). Le verdict s'affiche sur la page du site, pas ici.
+Jamais chargé sur le poste Windows.
 
 Scénario (`TMO_SIM_SCENARIO`, écrit par le lanceur du simulateur) :
 {"orders": [{"id", "date", "customer", "country", "carrier",
@@ -24,7 +25,7 @@ from customtkinter import CTkImage
 from PIL import Image
 
 HELP = "Clique sur le ticket, puis sur les articles, comme si tu les bipais."
-TONES = {"bleu": "#236CFF", "vert": "#19b97a", "rouge": "#f0504a", "ambre": "#f5a524"}
+TONES = {"bleu": "#236CFF", "ambre": "#f5a524"}
 TICKET_WIDTH = 34  # caractères, comme le ticket imprimé (police à chasse fixe)
 
 
@@ -85,16 +86,15 @@ class SimTable(ctk.CTkToplevel):
         parent: ctk.CTk,
         orders: list[dict],
         scan: Callable[[str], None],
-        action: Callable[[str], None],
         recording_order: Callable[[], str | None],
         site_url: str,
     ) -> None:
         super().__init__(parent)
         self.orders = orders
-        self.scan, self.action, self.recording_order = scan, action, recording_order
+        self.scan, self.recording_order = scan, recording_order
         self.site_url = site_url.rstrip("/")
         self.index = 0
-        self.traces: dict[str, list[tuple[str, str]]] = {}
+        self.traces: dict[str, list[str]] = {}
         self._images: list[CTkImage] = []  # garde les images en vie
 
         self.title("Table de préparation (SIMULATION)")
@@ -122,12 +122,6 @@ class SimTable(ctk.CTkToplevel):
         bar = ctk.CTkFrame(self, fg_color="transparent")
         bar.grid(row=3, column=0, sticky="ew", padx=20, pady=(4, 16))
         big = {"height": 64, "font": ("Arial", 24, "bold"), "corner_radius": 12}
-        self.validate_btn = ctk.CTkButton(bar, text="Valider", fg_color="#19b97a", hover_color="#15a06a",
-                                          text_color="#05281c", command=lambda: self._action("validate"), **big)
-        self.validate_btn.pack(side="left", padx=(0, 12), ipadx=20)
-        self.next_btn = ctk.CTkButton(bar, text="Suivant", fg_color="#4b5563", hover_color="#374151",
-                                      command=lambda: self._action("next"), **big)
-        self.next_btn.pack(side="left", ipadx=20)
         self.order_btn = ctk.CTkButton(bar, text="Commande suivante", fg_color="#236CFF", hover_color="#1A5FE8",
                                        command=self._next_order, **big)
         self.order_btn.pack(side="right", ipadx=20)
@@ -203,14 +197,14 @@ class SimTable(ctk.CTkToplevel):
         self._clear()
         self.progress.configure(text="Récap : ce que TMO a envoyé au site")
         self.order_btn.configure(text="Recommencer")
-        self._say("Fini. Ouvre une commande pour voir la trace dans WCBM.", "#19b97a")
+        self._say("Fini. Ouvre une commande pour voir la trace dans WCBM.", TONES["bleu"])
         for n, order in enumerate(self.orders):
             oid = str(order["id"])
             row = ctk.CTkFrame(self.body, fg_color="#ffffff", corner_radius=10)
             row.grid(row=n, column=0, sticky="ew", pady=6)
             self.body.grid_columnconfigure(0, weight=1)
             done = self.traces.get(oid, [])
-            text = f"Commande {oid} : " + (", ".join(t for t, _ in done) if done else "rien d'envoyé")
+            text = f"Commande {oid} : " + (", ".join(done) if done else "rien d'envoyé")
             ctk.CTkLabel(row, text=text, font=("Arial", 18), text_color="#1d2330", wraplength=820,
                          justify="left", anchor="w").pack(side="left", padx=14, pady=12, fill="x", expand=True)
             ctk.CTkButton(row, text="Voir sur le site", font=("Arial", 18, "bold"), height=44, fg_color="#236CFF",
@@ -229,20 +223,17 @@ class SimTable(ctk.CTkToplevel):
 
     def _scan_article(self, art: dict, count: ctk.CTkLabel) -> None:
         if self.recording_order() != str(self.orders[self.index]["id"]):
-            self._say("Clique d'abord sur le ticket.", "#f5a524")
+            self._say("Clique d'abord sur le ticket.", TONES["ambre"])
             return
         if not art.get("scannable"):
-            self._say("Pas de code-barres : regarde l'article, puis Valider.", "#f5a524")
+            self._say("Pas de code-barres : clique « Compté » sur la page.", TONES["ambre"])
             return
         n = self._counts[id(art)] = self._counts.get(id(art), 0) + 1
         count.configure(text=f"Bipé {n} fois")
+        label = f"{art['name']} {art.get('size') or ''}".strip()
+        self.traces.setdefault(str(self.orders[self.index]["id"]), []).append(label)
+        self._say("Bip envoyé. Le verdict est sur la page.", TONES["bleu"])
         self.scan(art["ean"])
-
-    def _action(self, name: str) -> None:
-        if self.recording_order() != str(self.orders[self.index]["id"]):
-            self._say("Clique d'abord sur le ticket.", "#f5a524")
-            return
-        self.action(name)
 
     def _next_order(self) -> None:
         if self.order_btn.cget("text") == "Recommencer":
@@ -257,20 +248,9 @@ class SimTable(ctk.CTkToplevel):
     def _open_order(self, order_id: str) -> None:
         subprocess.Popen(["open", f"{self.site_url}/wp-admin/post.php?post={order_id}&action=edit"])
 
-    # --- retours de TMO ---------------------------------------------------------------
-
-    def on_verdict(self, order_id: str, title: str, tone: str, traced: bool, detail: str = "") -> None:
-        hint = f" : {detail[0].lower()}{detail[1:]}" if detail and tone == "rouge" else ""
-        self._say(title + hint, TONES.get(tone, "#3a404c"))
-        if traced:
-            self.traces.setdefault(str(order_id), []).append((title, tone))
-
-    def on_message(self, text: str, tone: str) -> None:
-        self._say(text, TONES.get(tone, "#3a404c"))
-
     def _say(self, text: str, color: str) -> None:
         try:
-            dark = color in (TONES["vert"], TONES["ambre"])
+            dark = color == TONES["ambre"]
             self.status.configure(text=text, fg_color=color, text_color="#111111" if dark else "#ffffff")
         except Exception:
             pass

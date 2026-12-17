@@ -2,6 +2,7 @@ from __future__ import annotations
 
 __version__ = "1.4.0"
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 import os
@@ -24,9 +25,9 @@ from PIL import Image
 from customtkinter import CTkImage
 import cv2
 
-from core import hotkeys, site_client
+from core import site_client
 from core.config import AppConfig, load_config, log_path, save_config, resolve_output_dir, set_last_run_version
-from core.product_check import OrderCheck, Row, Verdict, is_product_code
+from core.product_check import is_product_code
 from core.logging_setup import setup_logging
 from core.recorder import Recorder, RecorderEvent, list_cameras, simulation_mode
 from core.serial_scanner import SerialScanner, list_serial_ports
@@ -774,100 +775,6 @@ class OverlayWindow(ctk.CTkToplevel):
         except Exception:
             return
 
-    # --- Scan des produits : l'overlay s'agrandit, sans jamais prendre le focus ---------
-    # (la douchette clavier tape dans TMO). Couleurs de docs/design/scan-produit/maquette.html.
-
-    _TONES = {
-        "bleu": ("#236CFF", "#ffffff"),
-        "vert": ("#19b97a", "#05281c"),
-        "rouge": ("#f0504a", "#ffffff"),
-        "ambre": ("#f5a524", "#2a1c00"),
-    }
-    _ROW_STYLE = {
-        "done": ("✓", "#0f3a2b", "#7be3b8"),
-        "current": ("▶", "#12285c", "#ffffff"),
-        "todo": ("·", "#262a33", "#d1d5db"),
-    }
-    _MAX_ROWS = 6
-
-    def _check_panel(self) -> ctk.CTkFrame:
-        frame = getattr(self, "_check_frame", None)
-        if frame is None:
-            frame = ctk.CTkFrame(self, fg_color="#1e2128")
-            self._check_frame = frame
-        for child in frame.winfo_children():
-            child.destroy()
-        frame.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
-        frame.grid_columnconfigure(0, weight=1)
-        return frame
-
-    def _resize(self, height: int) -> None:
-        try:
-            self.geometry(f"{460 if height > 70 else 200}x{height}+{self.winfo_x()}+{self.winfo_y()}")
-        except Exception:
-            pass
-
-    def _verdict_banner(self, frame: ctk.CTkFrame, row: int, title: str, detail: str, tone: str) -> None:
-        bg, fg = self._TONES.get(tone, self._TONES["bleu"])
-        ctk.CTkLabel(
-            frame, text=title, fg_color=bg, text_color=fg, corner_radius=8,
-            font=("Arial", 22, "bold"), anchor="w", padx=12, height=44,
-        ).grid(row=row, column=0, sticky="ew", padx=6, pady=(6, 0))
-        if detail:
-            ctk.CTkLabel(frame, text=_fit(detail, 52), text_color="#d1d5db", font=("Arial", 14), anchor="w").grid(
-                row=row + 1, column=0, sticky="ew", padx=12, pady=(2, 0)
-            )
-
-    def show_check_message(self, order_id: str, text: str, tone: str) -> None:
-        try:
-            frame = self._check_panel()
-            self._verdict_banner(frame, 0, text, f"Commande {order_id}", tone)
-            self._resize(70 + 90)
-        except Exception:
-            return
-
-    def show_check(self, order_id: str, done: int, total: int, rows: "list[Row]", verdict: "Verdict") -> None:
-        try:
-            frame = self._check_panel()
-            ctk.CTkLabel(
-                frame, text=f"{done}/{total} pièces", font=("Arial", 26, "bold"), anchor="w", text_color="#f4f5f7"
-            ).grid(row=0, column=0, sticky="ew", padx=12, pady=(6, 2))
-            current = next((i for i, r in enumerate(rows) if r.state == "current"), 0)
-            start = max(0, current - self._MAX_ROWS + 1)  # l'article en cours reste toujours visible
-            shown = rows[start : start + self._MAX_ROWS]
-            for i, r in enumerate(shown, start=1):
-                mark, bg, fg = self._ROW_STYLE.get(r.state, self._ROW_STYLE["todo"])
-                text = f"{mark}  {_fit(r.name, 30)}" + (f"  ·  {r.size}" if r.size else "") + f"   {r.qty_text}"
-                ctk.CTkLabel(
-                    frame, text=text, fg_color=bg, text_color=fg, corner_radius=6,
-                    font=("Arial", 15, "bold" if r.state == "current" else "normal"), anchor="w", padx=10, height=30,
-                ).grid(row=i, column=0, sticky="ew", padx=6, pady=2)
-            n = len(shown) + 1
-            if len(rows) > len(shown):
-                ctk.CTkLabel(frame, text=f"+ {len(rows) - len(shown)} autres articles", text_color="#a4abb8", anchor="w").grid(
-                    row=n, column=0, sticky="ew", padx=12
-                )
-                n += 1
-            detail = verdict.detail + (f"   {verdict.code}" if verdict.code and verdict.kind in ("not_in_order", "wrong_size") else "")
-            self._verdict_banner(frame, n, verdict.title, detail, verdict.tone)
-            ctk.CTkLabel(
-                frame, text="Valider : article en cours   ·   Suivant : article suivant",
-                text_color="#a4abb8", font=("Arial", 11), anchor="w",
-            ).grid(row=n + 2, column=0, sticky="ew", padx=12, pady=(4, 6))
-            extra = 1 if len(rows) > len(shown) else 0
-            self._resize(70 + 50 + 34 * (len(shown) + extra) + 100 + 26)
-        except Exception:
-            return
-
-    def hide_check(self) -> None:
-        frame = getattr(self, "_check_frame", None)
-        if frame is not None:
-            try:
-                frame.grid_remove()
-            except Exception:
-                pass
-        self._resize(70)
-
     def set_qr_debug(self, text: str) -> None:
         return
 
@@ -1177,28 +1084,6 @@ class DeadManSwitchDialog(ctk.CTkToplevel):
 UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 
 
-def _fit(text: str, limit: int) -> str:
-    """Coupe un libellé trop long pour l'overlay (460 px) au lieu de le laisser déborder."""
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
-
-
-def _beep_for(tone: str) -> None:
-    """Bip court pour un OK, long et grave pour un refus (Windows seulement, sans bloquer)."""
-    if os.name != "nt":
-        return
-    freq, ms = {"vert": (1760, 70), "rouge": (440, 400)}.get(tone, (880, 150))
-
-    def _play() -> None:
-        try:
-            import winsound
-
-            winsound.Beep(freq, ms)
-        except Exception:
-            pass
-
-    threading.Thread(target=_play, name="tmo_beep", daemon=True).start()
-
-
 class TmoApp(ctk.CTk):
     def __init__(self, recorder: Recorder, config: AppConfig) -> None:
         super().__init__()
@@ -1304,18 +1189,9 @@ class TmoApp(ctk.CTk):
         self._serial_scanner: SerialScanner | None = None
         self._start_serial_scanner(config)
 
-        # Scan des produits (docs/design/scan-produit) : actif si le poste est associé au site.
-        self._check: OrderCheck | None = None
-        self._check_events: queue.Queue[tuple[str, list | str | None]] = queue.Queue()
-        self._check_after_id: str | None = None
-        self._hotkeys = hotkeys.GlobalHotkeys()
-        self._hotkeys_started = False
-        self._start_hotkeys()
-        if os.name != "nt":
-            # Hors Windows (simulation sur Mac) : pas de RegisterHotKey, touches de la fenêtre TMO.
-            for action, keys in ((hotkeys.ACTION_VALIDATE, "V"), (hotkeys.ACTION_NEXT, "S")):
-                for key in (keys, keys.lower()):
-                    self.bind_all(f"<Control-Shift-KeyPress-{key}>", lambda _e, a=action: self._hotkeys.actions.put(a))
+        # Scan des produits : chaque bip part au site (un envoi à la fois, dans l'ordre) ; le verdict
+        # s'affiche dans la fenêtre « Vérification de commande », jamais dans TMO.
+        self._check_sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tmo_product_check")
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -1444,8 +1320,6 @@ class TmoApp(ctk.CTk):
         except queue.Empty:
             pass
 
-        self._poll_product_check()
-
         self._check_dead_man_switch()
 
         if not self._closing:
@@ -1464,7 +1338,6 @@ class TmoApp(ctk.CTk):
         elif ev.type == "recording_stopped" and ev.order_id:
             self._video_jobs.notify_recording(False)
             self._dismiss_dms_dialog()
-            self._end_product_check()
             self._set_status(self._ready_status_text())
 
         elif ev.type == "error":
@@ -1657,9 +1530,9 @@ class TmoApp(ctk.CTk):
 
         self.after(20, self._poll_serial_scanner)
 
-    # --- Scan des produits (docs/design/scan-produit) -----------------------------
-    # Informe sans bloquer : une panne du site affiche « Contrôle indisponible »,
-    # la vidéo et l'impression continuent comme avant.
+    # --- Scan des produits : TMO transmet, le site juge et affiche ------------------
+    # Informe sans bloquer : une panne du site est notée dans tmo.log, la vidéo et
+    # l'impression continuent comme avant.
 
     def _open_sim_table(self):
         """Simulateur Mac seulement (TMO_SIMULATION=1 et scénario fourni par le lanceur)."""
@@ -1673,7 +1546,6 @@ class TmoApp(ctk.CTk):
                 self,
                 load_scenario(path),
                 scan=self._start_from_raw,
-                action=self._hotkeys.actions.put,
                 recording_order=lambda: self.recorder.recording_order_id,
                 site_url=self.site_url or "",
             )
@@ -1684,104 +1556,16 @@ class TmoApp(ctk.CTk):
     def _product_check_enabled(self) -> bool:
         return bool(self.site_url and self.config.video_key_id and self.config.video_key_protected)
 
-    def _start_hotkeys(self) -> None:
-        if self._hotkeys_started or not self._product_check_enabled():
-            return
-        self._hotkeys_started = self._hotkeys.start()
-
     def _start_product_check(self, order_id: str) -> None:
-        self._check = None
-        if not self._product_check_enabled() or self._overlay_window is None:
-            return
-        self._overlay_window.show_check_message(order_id, "Chargement des articles…", "bleu")
-        if self._sim_table is not None:
-            self._sim_table.on_message("Chargement des articles…", "bleu")
-        link = self._make_site_link()
-
-        def _load() -> None:
-            self._check_events.put((order_id, site_client.fetch_lines(link, order_id)))
-
-        threading.Thread(target=_load, name="tmo_product_check", daemon=True).start()
-
-    def _end_product_check(self) -> None:
-        self._check = None
-        if self._check_after_id is not None:
-            try:
-                self.after_cancel(self._check_after_id)
-            except Exception:
-                pass
-            self._check_after_id = None
-        if self._overlay_window is not None:
-            self._overlay_window.hide_check()
-
-    def _poll_product_check(self) -> None:
-        try:
-            while True:
-                order_id, lines = self._check_events.get_nowait()
-                if order_id != self.recorder.recording_order_id or self._overlay_window is None:
-                    continue  # réponse d'une commande déjà quittée
-                if lines == site_client.OFF:
-                    self._overlay_window.hide_check()
-                    continue
-                if not isinstance(lines, list):
-                    self._overlay_window.show_check_message(order_id, "Contrôle indisponible", "ambre")
-                    if self._sim_table is not None:
-                        self._sim_table.on_message("Contrôle indisponible", "ambre")
-                    continue
-                self._check = OrderCheck(order_id, lines)
-                self._show_check(self._check.prompt())
-        except queue.Empty:
-            pass
-
-        try:
-            while True:
-                action = self._hotkeys.actions.get_nowait()
-                if self._check is not None:
-                    verdict = hotkeys.dispatch(action, self._check)
-                    if verdict is not None:
-                        self._show_check(verdict)
-        except queue.Empty:
-            pass
+        """Ticket scanné : nouvelle préparation, compteurs du site à zéro."""
+        if self._product_check_enabled():
+            self._check_sender.submit(site_client.start, self._make_site_link(), order_id)
 
     def _on_product_scan(self, raw: str) -> None:
-        if self._check is None:
-            log.info("product_scan_ignored reason=no_check code=%s", raw)
-            return
-        self._show_check(self._check.scan(raw))
-
-    def _show_check(self, verdict: Verdict) -> None:
-        check = self._check
-        if check is None or self._overlay_window is None:
-            return
-        if verdict.result:
-            event = verdict.trace()
-            log.info(
-                "product_check order_id=%s line_id=%s verdict=%s code=%s qty=%s",
-                check.order_id, event["line_id"], event["verdict"], event["code"], event["qty"],
-            )
-            link, order_id = self._make_site_link(), check.order_id
-            threading.Thread(
-                target=lambda: site_client.post_trace(link, order_id, event),
-                name="tmo_product_trace", daemon=True,
-            ).start()
-            _beep_for(verdict.tone)
-        self._overlay_window.show_check(check.order_id, check.pieces_done, check.pieces_total, check.rows(), verdict)
-        if self._sim_table is not None:
-            self._sim_table.on_verdict(check.order_id, verdict.title, verdict.tone, bool(verdict.result), verdict.detail)
-        if self._check_after_id is not None:
-            try:
-                self.after_cancel(self._check_after_id)
-            except Exception:
-                pass
-            self._check_after_id = None
-        # Un OK s'efface vers l'article suivant ; un rouge ou un orange reste jusqu'au geste suivant.
-        if verdict.result and verdict.tone == "vert" and not check.complete:
-            self._check_after_id = self.after(1500, self._show_check_prompt)
-
-    def _show_check_prompt(self) -> None:
-        self._check_after_id = None
-        if self._check is not None:
-            self._show_check(self._check.prompt())
+        order_id = self.recorder.recording_order_id
+        if order_id:
+            log.info("product_scan order_id=%s code=%s", order_id, raw)
+            self._check_sender.submit(site_client.post_scan, self._make_site_link(), order_id, raw)
 
     def _on_config_clicked(self) -> None:
         if self._config_window is not None and self._config_window.winfo_exists():
@@ -1873,7 +1657,6 @@ class TmoApp(ctk.CTk):
         self._set_status(self._ready_status_text())
         self._update_disk_label()
         self._video_jobs.reset()
-        self._start_hotkeys()
 
     def _set_video_status(self, level: str, text: str) -> None:
         colors = {"ok": "#10b981", "info": "#9ca3af", "warn": "#f59e0b", "error": "#ef4444"}
@@ -1988,7 +1771,7 @@ class TmoApp(ctk.CTk):
                     pass
             self.recorder.stop()
             self._stop_serial_scanner()
-            self._hotkeys.stop()
+            self._check_sender.shutdown(wait=False, cancel_futures=True)
             # Enregistrement arrêté : jamais d'installation pendant une préparation.
             if self._update_installer:
                 ok, error = run_installer(self._update_installer, silent=self._update_silent)
