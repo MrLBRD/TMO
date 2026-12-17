@@ -28,7 +28,7 @@ from core import hotkeys, site_client
 from core.config import AppConfig, load_config, log_path, save_config, resolve_output_dir, set_last_run_version
 from core.product_check import OrderCheck, Row, Verdict, is_product_code
 from core.logging_setup import setup_logging
-from core.recorder import Recorder, RecorderEvent, list_cameras, simulation_mode
+from core.recorder import Recorder, RecorderEvent, SecondCamera, list_cameras, simulation_mode
 from core.serial_scanner import SerialScanner, list_serial_ports
 from core.storage import (
     clean_old_videos,
@@ -47,6 +47,8 @@ import logging
 log = logging.getLogger(__name__)
 
 DISPLAY_WIDTH = 960
+# Résolution par caméra (0 = auto : 1080p si la caméra le tient, sinon 720p). Pas de 4K.
+RESOLUTIONS = {"Auto": 0, "1080p": 1080, "720p": 720}
 DISPLAY_HEIGHT = 540
 
 DISK_WARN_FREE_BYTES = 10 * 1024 * 1024 * 1024
@@ -89,6 +91,19 @@ def resource_path(rel: str) -> str:
     return str(Path(base) / rel)
 
 
+def _resolution_label(height: int) -> str:
+    return next((k for k, v in RESOLUTIONS.items() if v == height), "Auto")
+
+
+def _resolution_choices(supports_1080: bool | None) -> list[str]:
+    """1080p proposé sauf si la caméra l'a déjà refusé."""
+    return [k for k in RESOLUTIONS if not (k == "1080p" and supports_1080 is False)]
+
+
+def _size_text(size: tuple[int, int] | None) -> str:
+    return f"{size[0]}×{size[1]}" if size and size[0] > 0 else ""
+
+
 class ConfigWindow(ctk.CTkToplevel):
     def __init__(
         self,
@@ -106,6 +121,8 @@ class ConfigWindow(ctk.CTkToplevel):
         self._recorder = recorder
         self._preview_photo: CTkImage | None = None
         self._preview_after_id: str | None = None
+        self._cam2_photo: CTkImage | None = None
+        self._cam2_preview: SecondCamera | None = None  # 2e caméra choisie ici, pas encore enregistrée
         recorder.pause_qr(True)
 
         self.title("Configuration")
@@ -140,16 +157,67 @@ class ConfigWindow(ctk.CTkToplevel):
         self.refresh_button = ctk.CTkButton(self._scroll, text="Rafraîchir", command=self._refresh_cameras)
         self.refresh_button.grid(row=0, column=2, sticky="e", padx=(0, 12), pady=(12, 6))
 
-        ctk.CTkLabel(self._scroll, text="Flip caméra").grid(
-            row=1, column=0, sticky="w", padx=12, pady=6
+        # Réglages des caméras : flip, résolution, 2e caméra (un cadre pour ne pas renuméroter la grille)
+        cams = ctk.CTkFrame(self._scroll, fg_color="transparent")
+        cams.grid(row=1, column=0, columnspan=3, sticky="ew")
+        cams.grid_columnconfigure(1, weight=1)
+        # Même colonne de libellés que le reste de la fenêtre.
+        self.after(50, lambda: cams.grid_columnconfigure(0, minsize=self._scroll.grid_bbox(0, 0)[2]))
+
+        ctk.CTkLabel(cams, text="Flip caméra").grid(
+            row=0, column=0, sticky="w", padx=12, pady=6
         )
         self.flip_var = tk.StringVar(value=(config.camera_flip or "none"))
         self.flip_menu = ctk.CTkOptionMenu(
-            self._scroll,
+            cams,
             variable=self.flip_var,
             values=["none", "horizontal", "vertical", "both"],
         )
-        self.flip_menu.grid(row=1, column=1, columnspan=2, sticky="ew", padx=12, pady=6)
+        self.flip_menu.grid(row=0, column=1, columnspan=2, sticky="ew", padx=12, pady=6)
+
+        ctk.CTkLabel(cams, text="Résolution").grid(row=1, column=0, sticky="w", padx=12, pady=6)
+        self.height_var = tk.StringVar(value=_resolution_label(config.camera_height))
+        ctk.CTkOptionMenu(
+            cams, variable=self.height_var, values=_resolution_choices(recorder.supports_1080)
+        ).grid(row=1, column=1, sticky="ew", padx=12, pady=6)
+        ctk.CTkLabel(cams, text=_size_text(recorder.resolution), text_color="#9ca3af", width=90, anchor="w").grid(
+            row=1, column=2, sticky="w", padx=(0, 12), pady=6
+        )
+
+        ctk.CTkLabel(cams, text="2e caméra", font=("Arial", 13, "bold"), anchor="w").grid(
+            row=2, column=0, sticky="w", padx=12, pady=(12, 6)
+        )
+        self.camera2_on = tk.BooleanVar(value=config.camera2_index >= 0)
+        ctk.CTkSwitch(
+            cams, text="Activée", variable=self.camera2_on, command=self._on_camera2_change
+        ).grid(row=2, column=1, sticky="w", padx=12, pady=(12, 6))
+
+        ctk.CTkLabel(cams, text="Caméra").grid(row=3, column=0, sticky="w", padx=12, pady=6)
+        self.camera2_var = tk.StringVar(value=str(max(config.camera2_index, 0)))
+        self.camera2_menu = ctk.CTkOptionMenu(
+            cams, variable=self.camera2_var, values=[self.camera2_var.get()],
+            command=lambda _v: self._on_camera2_change(),
+        )
+        self.camera2_menu.grid(row=3, column=1, columnspan=2, sticky="ew", padx=12, pady=6)
+
+        cam2 = recorder.camera2
+        ctk.CTkLabel(cams, text="Résolution").grid(row=4, column=0, sticky="w", padx=12, pady=6)
+        self.height2_var = tk.StringVar(value=_resolution_label(config.camera2_height))
+        ctk.CTkOptionMenu(
+            cams, variable=self.height2_var,
+            values=_resolution_choices(cam2.supports_1080 if cam2 is not None else None),
+            command=lambda _v: self._on_camera2_change(),
+        ).grid(row=4, column=1, sticky="ew", padx=12, pady=6)
+        ctk.CTkLabel(
+            cams, text=_size_text(cam2.resolution if cam2 is not None else None), text_color="#9ca3af", width=90, anchor="w"
+        ).grid(row=4, column=2, sticky="w", padx=(0, 12), pady=6)
+
+        self.camera2_preview_label = ctk.CTkLabel(cams, text="Caméra 2 éteinte", width=280, height=158)
+        self.camera2_preview_label.grid(row=5, column=0, columnspan=3, padx=12, pady=(6, 0))
+        ctk.CTkLabel(
+            cams, text="Elle filme la table en plus de la caméra 1. Débranchée, la caméra 1 continue seule.",
+            font=("Arial", 11), text_color="#9ca3af",
+        ).grid(row=6, column=0, columnspan=3, padx=12, pady=(2, 4))
 
         ctk.CTkLabel(self._scroll, text="Dossier vidéos").grid(
             row=2, column=0, sticky="w", padx=12, pady=6
@@ -349,6 +417,7 @@ class ConfigWindow(ctk.CTkToplevel):
             pass
 
     def destroy(self) -> None:
+        self._stop_cam2_preview()
         if self._preview_after_id is not None:
             try:
                 self.after_cancel(self._preview_after_id)
@@ -434,7 +503,53 @@ class ConfigWindow(ctk.CTkToplevel):
             except Exception:
                 pass
 
+        self._update_cam2_preview()
         self._preview_after_id = self.after(100, self._update_preview)
+
+    def _camera2_index(self) -> int:
+        """Index choisi pour la 2e caméra, -1 si éteinte ou illisible."""
+        if not self.camera2_on.get():
+            return -1
+        try:
+            return int((self.camera2_var.get().strip().split() or ["-1"])[0])
+        except ValueError:
+            return -1
+
+    def _stop_cam2_preview(self) -> None:
+        cam, self._cam2_preview = self._cam2_preview, None
+        if cam is not None:
+            threading.Thread(target=cam.stop, name="tmo_cam2_preview_stop", daemon=True).start()
+
+    def _on_camera2_change(self) -> None:
+        """Aperçu de la caméra choisie : celle qui tourne déjà, sinon ouverte le temps de la fenêtre."""
+        self._stop_cam2_preview()
+        index = self._camera2_index()
+        running = self._recorder.camera2
+        if index < 0 or index == self._recorder.camera_index or (running is not None and running.index == index):
+            return
+        self._cam2_preview = SecondCamera(index, queue.Queue(), RESOLUTIONS.get(self.height2_var.get(), 0))
+        self._cam2_preview.start()
+
+    def _update_cam2_preview(self) -> None:
+        index = self._camera2_index()
+        running = self._recorder.camera2
+        if index == self._recorder.camera_index:
+            self.camera2_preview_label.configure(image=None, text="Déjà la caméra 1")
+            return
+        cam = self._cam2_preview or (running if running is not None and running.index == index else None)
+        frame = cam.get_latest_frame() if cam is not None else None
+        if frame is None:
+            self.camera2_preview_label.configure(
+                image=None, text="Caméra 2 éteinte" if index < 0 else "Caméra 2 : pas d'image"
+            )
+            return
+        try:
+            rgb = cv2.cvtColor(cv2.resize(frame, (280, 158)), cv2.COLOR_BGR2RGB)
+            img = Image.fromarray(rgb)
+            self._cam2_photo = CTkImage(light_image=img, dark_image=img, size=(280, 158))
+            self.camera2_preview_label.configure(image=self._cam2_photo, text="")
+        except Exception:
+            pass
 
     def _detect_chrome(self) -> None:
         try:
@@ -533,10 +648,14 @@ class ConfigWindow(ctk.CTkToplevel):
         except Exception:
             pass
 
-        active_index = self._recorder.camera_index
+        # Caméras déjà ouvertes : jamais rouvertes pour la sonde (ça couperait leur image).
+        busy = {self._recorder.camera_index}
+        for cam in (self._recorder.camera2, self._cam2_preview):
+            if cam is not None:
+                busy.add(cam.index)
 
         def _work() -> None:
-            cameras = list_cameras(max_index=max_index, skip_index=active_index)
+            cameras = list_cameras(max_index=max_index, skip=busy)
             self.after(0, lambda: self._apply_camera_list(cameras))
 
         threading.Thread(target=_work, name="tmo_list_cameras", daemon=True).start()
@@ -580,6 +699,9 @@ class ConfigWindow(ctk.CTkToplevel):
         try:
             self.camera_menu.configure(values=values)
             self.camera_var.set(selected)
+            self.camera2_menu.configure(values=values)
+            current2 = self.camera2_var.get().strip().split()[:1]
+            self.camera2_var.set(next((v for v in values if v.split()[:1] == current2), values[-1]))
         except Exception:
             pass
 
@@ -660,8 +782,18 @@ class ConfigWindow(ctk.CTkToplevel):
             self.error_label.configure(text="Sélectionnez un port série pour la douchette")
             return
 
+        camera2_index = self._camera2_index()
+        if camera2_index == camera_index:
+            self.error_label.configure(text="La 2e caméra doit être une autre caméra que la 1re")
+            return
+        # L'aperçu libère la caméra avant que l'enregistreur ne l'ouvre.
+        self._stop_cam2_preview()
+
         cfg = AppConfig(
             camera_index=camera_index,
+            camera_height=RESOLUTIONS.get(self.height_var.get(), 0),
+            camera2_index=camera2_index,
+            camera2_height=RESOLUTIONS.get(self.height2_var.get(), 0),
             camera_flip=self.flip_var.get().strip(),
             output_dir=self.output_entry.get().strip(),
             retention_days=retention_days,
@@ -1285,7 +1417,11 @@ class TmoApp(ctk.CTk):
         self.video_label.grid(row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 12))
         self._video_events: queue.Queue[Callable[[], None]] = queue.Queue()
         self._pairing = False
+        # Avertissement de la 2e caméra (débranchée) : la 1re continue de filmer.
+        self.camera2_label = ctk.CTkLabel(bottom, text="", anchor="w", text_color="#f59e0b")
+        self.camera2_label.grid(row=6, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 12))
         self._video_jobs = VideoJobs(
+            cameras=lambda: 2 if self.recorder.camera2 is not None else 1,
             link_factory=self._make_site_link,
             output_dir=lambda: self.recorder.output_dir,
             app_version=__version__,
@@ -1480,6 +1616,11 @@ class TmoApp(ctk.CTk):
                 self._set_status(f"Erreur : {ev.message}")
             else:
                 self._set_status("Erreur")
+
+        elif ev.type == "camera2":
+            self.camera2_label.configure(
+                text="" if ev.message == "back" else "Caméra 2 débranchée : la caméra 1 continue de filmer"
+            )
 
         elif ev.type == "qr_detected":
             raw = (ev.message or "").strip()
@@ -1822,7 +1963,9 @@ class TmoApp(ctk.CTk):
         camera_changed = (
             cfg.camera_index != previous.camera_index
             or cfg.camera_flip != previous.camera_flip
+            or cfg.camera_height != previous.camera_height
         )
+        camera2_changed = (cfg.camera2_index, cfg.camera2_height) != (previous.camera2_index, previous.camera2_height)
 
         scan_enabled = cfg.input_mode == "camera"
 
@@ -1849,9 +1992,16 @@ class TmoApp(ctk.CTk):
                 qr_brightness=cfg.qr_brightness,
                 qr_contrast=cfg.qr_contrast,
                 scan_enabled=scan_enabled,
+                camera_height=cfg.camera_height,
+                camera2_index=cfg.camera2_index,
+                camera2_height=cfg.camera2_height,
             )
             self.recorder.start()
+            self.camera2_label.configure(text="")
         else:
+            if camera2_changed:  # la 1re caméra n'est pas rouverte
+                self.recorder.set_camera2(cfg.camera2_index, cfg.camera2_height)
+                self.camera2_label.configure(text="")
             # Only QR/ROI/output changed → apply live, no camera re-open.
             self.recorder.apply_settings(
                 output_dir=output_dir,
@@ -2096,6 +2246,9 @@ def main() -> None:
         qr_brightness=cfg.qr_brightness,
         qr_contrast=cfg.qr_contrast,
         scan_enabled=cfg.input_mode == "camera",
+        camera_height=cfg.camera_height,
+        camera2_index=cfg.camera2_index,
+        camera2_height=cfg.camera2_height,
     )
     recorder.start()
 

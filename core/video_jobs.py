@@ -43,7 +43,12 @@ MAX_REQUESTS_PER_POLL = 5
 MAX_CHUNK_BYTES = 8 * 1024 * 1024
 MAX_CHUNKS = 1024
 OUT_FPS = 15
-OUT_MAX_HEIGHT = 720
+OUT_MAX_HEIGHT = 1080  # une caméra 1080p est envoyée en 1080p (2 Mbit/s), une 720p en 720p (1 Mbit/s)
+# Vue demandée par le site (2 caméras) : les deux fichiers, ou une vidéo avec incrustation,
+# caméra 1 ou 2 en grand. Absente (site ancien) : caméra 1 seule, comme avant.
+VIEWS = ("both", "pip1", "pip2")
+PIP_RATIO = 0.3  # largeur de la vidéo incrustée, en part de la grande
+PIP_MARGIN = 16
 FFMPEG_TIMEOUT_S = 30 * 60
 STATE_KEEP_S = 7 * 24 * 3600
 LOGS_MAX_BYTES = 5 * 1024 * 1024
@@ -98,6 +103,79 @@ def find_order_videos(output_dir: Path, order_id: str) -> list[Path]:
     return [p for _, p in sorted(found)]
 
 
+def find_twin(output_dir: Path, main: Path) -> Path | None:
+    """Fichier de la 2e caméra filmé avec `main` (`123456_1.mp4` → `123456_1-cam2.mp4`), sinon None."""
+    twin = main.with_name(main.stem + "-cam2.mp4")
+    try:
+        if _is_link(twin) or not twin.is_file() or not twin.resolve(strict=True).is_relative_to(output_dir.resolve(strict=True)):
+            return None
+    except OSError:
+        return None
+    return twin
+
+
+# ---------------------------------------------------------------------------
+# Incrustation (vue « une grande, une petite »)
+# ---------------------------------------------------------------------------
+
+def compose_pip(big: Path, small: Path, dst: Path, should_stop: Callable[[], bool]) -> bool:
+    """Une vidéo : `big` en plein cadre, `small` incrustée en haut à droite (mp4v, 15 i/s).
+
+    Les deux fichiers commencent au même instant (enregistreur) : l'image de chacun est prise à
+    la même heure. Si la petite s'arrête avant (caméra débranchée), l'incrustation disparaît ; si
+    la grande s'arrête avant, la petite passe en plein cadre jusqu'au bout.
+    """
+    caps = [cv2.VideoCapture(str(big)), cv2.VideoCapture(str(small))]
+    writer = None
+    i = 0
+    try:
+        if not all(c.isOpened() for c in caps):
+            return False
+        fps = [float(c.get(cv2.CAP_PROP_FPS) or 0.0) or 30.0 for c in caps]
+        size = _out_size(int(caps[0].get(cv2.CAP_PROP_FRAME_WIDTH)), int(caps[0].get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        if size[0] <= 0 or size[1] <= 0:
+            return False
+        writer = cv2.VideoWriter(str(dst), cv2.VideoWriter_fourcc(*"mp4v"), OUT_FPS, size)
+        if not writer.isOpened():
+            return False
+        frames: list[Any] = [None, None]
+        read = [0, 0]
+        alive = [True, True]
+        while True:
+            if i % 15 == 0 and should_stop():
+                raise Interrupted()
+            for k in (0, 1):
+                need = int(i / OUT_FPS * fps[k])  # image de cette caméra à la même heure
+                while alive[k] and read[k] <= need:
+                    ok, frame = caps[k].read()
+                    if ok:
+                        frames[k] = frame
+                        read[k] += 1
+                    else:
+                        alive[k], frames[k] = False, None
+            if not any(alive):
+                break
+            base, inset = (frames[0], frames[1]) if alive[0] else (frames[1], None)
+            if (base.shape[1], base.shape[0]) != size:
+                out = cv2.resize(base, size, interpolation=cv2.INTER_AREA)
+            else:
+                out = base.copy()
+            if inset is not None:
+                w = int(size[0] * PIP_RATIO) // 2 * 2
+                h = int(w * inset.shape[0] / inset.shape[1]) // 2 * 2
+                x, y = size[0] - w - PIP_MARGIN, PIP_MARGIN
+                out[y:y + h, x:x + w] = cv2.resize(inset, (w, h), interpolation=cv2.INTER_AREA)
+                cv2.rectangle(out, (x - 1, y - 1), (x + w, y + h), (255, 255, 255), 2)
+            writer.write(out)
+            i += 1
+    finally:
+        for c in caps:
+            c.release()
+        if writer is not None:
+            writer.release()
+    return i > 0 and dst.exists() and dst.stat().st_size > 0
+
+
 # ---------------------------------------------------------------------------
 # Réencodage H.264
 # ---------------------------------------------------------------------------
@@ -136,7 +214,7 @@ def probe_video(src: Path) -> tuple[int, int, float, int]:
 def encode_opencv(
     src: Path, dst: Path, should_stop: Callable[[], bool], api: int, fourcc: str = "H264"
 ) -> bool:
-    """Relit le mp4v et le réécrit (720p max, 15 i/s). `api` = cv2.CAP_MSMF sous Windows (Media Foundation)."""
+    """Relit le mp4v et le réécrit (1080p max, 15 i/s). `api` = cv2.CAP_MSMF sous Windows (Media Foundation)."""
     cap = cv2.VideoCapture(str(src))
     writer = None
     try:
@@ -181,9 +259,10 @@ def encode_ffmpeg(src: Path, dst: Path, should_stop: Callable[[], bool]) -> bool
     exe = find_ffmpeg()
     if not exe:
         return False
+    height = _out_size(*probe_video(src)[:2])[1]
     cmd = [
         exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-an",
-        "-c:v", "libopenh264", "-b:v", "1M", "-r", str(OUT_FPS), "-vf", f"scale=-2:{OUT_MAX_HEIGHT}",
+        "-c:v", "libopenh264", "-b:v", "2M" if height > 720 else "1M", "-r", str(OUT_FPS), "-vf", f"scale=-2:{height}",
         "-movflags", "+faststart", str(dst),
     ]
     flags = 0x00004000 | 0x08000000 if os.name == "nt" else 0  # BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
@@ -250,9 +329,9 @@ def file_sha256(path: Path) -> str:
 # Relève et envoi
 # ---------------------------------------------------------------------------
 
-def parse_poll(data: dict[str, Any]) -> tuple[list[tuple[str, str]], dict[str, set[int]]]:
-    """Demandes valides (au plus 5) et morceaux déjà reçus par video_id. Tout le reste est ignoré."""
-    requests_out: list[tuple[str, str]] = []
+def parse_poll(data: dict[str, Any]) -> tuple[list[tuple[str, str, str]], dict[str, set[int]]]:
+    """Demandes valides (au plus 5, avec leur vue, "" si aucune) et morceaux déjà reçus par video_id."""
+    requests_out: list[tuple[str, str, str]] = []
     resume: dict[str, set[int]] = {}
     raw = data.get("requests")
     for item in raw if isinstance(raw, list) else []:
@@ -262,8 +341,9 @@ def parse_poll(data: dict[str, Any]) -> tuple[list[tuple[str, str]], dict[str, s
         if not TOKEN_RE.fullmatch(rid) or not ORDER_ID_RE.fullmatch(oid):
             log.warning("prep_video_bad_request_ignored")
             continue
+        view = item.get("view")
         if len(requests_out) < MAX_REQUESTS_PER_POLL:
-            requests_out.append((rid, oid))
+            requests_out.append((rid, oid, view if view in VIEWS else ""))
         for r in item.get("resume") or []:
             if isinstance(r, dict) and TOKEN_RE.fullmatch(str(r.get("video_id", ""))):
                 chunks = r.get("received_chunks") or []
@@ -285,7 +365,9 @@ class VideoJobs:
         work_dir: Path,
         notify: Callable[[str, str], None],
         encoders: list[Callable[[Path, Path, Callable[[], bool]], bool]] | None = None,
+        cameras: Callable[[], int] = lambda: 1,
     ) -> None:
+        self._cameras = cameras
         self._link_factory = link_factory
         self._output_dir = output_dir
         self._app_version = app_version
@@ -391,6 +473,7 @@ class VideoJobs:
                 "app_version": self._app_version,
                 "recording": self.busy(),
                 "free_disk_mb": int(free // (1024 * 1024)) if free is not None else None,
+                "cameras": self._cameras(),  # 2 : le site propose de choisir la vue
             },
         )
         self.poll_seconds = clamp_poll_seconds(data.get("poll_seconds"))
@@ -398,8 +481,8 @@ class VideoJobs:
         logs_requested = data.get("logs_requested") is True
         if not pending and not logs_requested:
             return
-        for request_id, order_id in pending:
-            self._process(link, request_id, order_id, resume)
+        for request_id, order_id, view in pending:
+            self._process(link, request_id, order_id, resume, view)
         if logs_requested:
             self._check()
             link.post_bytes_gzip_json("/logs", build_logs_payload(app_config.log_path(), app_config.config_path()))
@@ -409,18 +492,30 @@ class VideoJobs:
         if self._stop.is_set() or self.busy():
             raise Interrupted()
 
-    def _process(self, link: SiteLink, request_id: str, order_id: str, resume: dict[str, set[int]]) -> None:
+    def _process(
+        self, link: SiteLink, request_id: str, order_id: str, resume: dict[str, set[int]], view: str = ""
+    ) -> None:
         state = self._load_state()
         done: list[str] = state["done"].setdefault(request_id, {"names": [], "at": time.time()})["names"]
         found = 0
+        output_dir = self._output_dir()
         try:
-            for src in find_order_videos(self._output_dir(), order_id):
-                self._check()
-                if src.name not in done:
-                    self._send_video(link, state, request_id, order_id, src, resume)
-                    done.append(src.name)
-                    self._save_state(state)
-                found += 1
+            for src in find_order_videos(output_dir, order_id):
+                twin = find_twin(output_dir, src) if view else None
+                # (nom envoyé au site, fichier en grand, fichier incrusté)
+                items: list[tuple[str, Path, Path | None]] = [(src.name, src, None)]
+                if twin is not None and view == "both":
+                    items.append((twin.name, twin, None))
+                elif twin is not None:
+                    big, small = (src, twin) if view == "pip1" else (twin, src)
+                    items = [(f"{src.stem}-{view}.mp4", big, small)]
+                for name, path, inset in items:
+                    self._check()
+                    if name not in done:
+                        self._send_video(link, state, request_id, order_id, path, resume, name, inset, src)
+                        done.append(name)
+                        self._save_state(state)
+                    found += 1
         except SiteError as e:
             if e.signed and e.status in (400, 409, 413, 422, 507):
                 try:
@@ -451,12 +546,19 @@ class VideoJobs:
         order_id: str,
         src: Path,
         resume: dict[str, set[int]],
+        source_name: str | None = None,
+        inset: Path | None = None,
+        main: Path | None = None,
     ) -> None:
+        """`src` envoyé sous `source_name` ; avec `inset`, d'abord composé (src en grand, inset en petit).
+        `main` : fichier de la 1re caméra, dont l'heure date l'enregistrement."""
+        source_name = source_name or src.name
+        main = main or src
         videos: dict[str, dict[str, Any]] = state["videos"]
         entry_id = next(
             (
                 vid for vid, v in videos.items()
-                if v.get("request_id") == request_id and v.get("source") == src.name
+                if v.get("request_id") == request_id and v.get("source") == source_name
                 and vid in resume and Path(v.get("file", "")).is_file()
             ),
             None,
@@ -466,16 +568,16 @@ class VideoJobs:
             entry = videos[entry_id]
             received = resume[entry_id]
         else:
-            prepared = prepare_video(src, self._work_dir, self.busy, self._encoders)
+            prepared = self._prepare(src, inset)
             try:
                 self._check()
                 size = prepared.path.stat().st_size
                 sha = file_sha256(prepared.path)
-                st = src.stat()
+                st = main.stat()
                 init = link.post_json(
                     f"/requests/{request_id}/videos",
                     {
-                        "source_name": src.name,
+                        "source_name": source_name,
                         "recorded_at": datetime.fromtimestamp(st.st_mtime - prepared.duration_s).strftime(
                             "%Y-%m-%d %H:%M:%S"
                         ),
@@ -493,7 +595,7 @@ class VideoJobs:
                 raise
             entry = {
                 "request_id": request_id,
-                "source": src.name,
+                "source": source_name,
                 "file": str(prepared.path),
                 "temporary": prepared.temporary,
                 "bytes": size,
@@ -545,6 +647,26 @@ class VideoJobs:
         self._save_state(state)
         self._log_sent(order_id, entry, time.monotonic() - started, "sent")
         self._discard(entry)
+
+    def _prepare(self, src: Path, inset: Path | None) -> PreparedVideo:
+        if inset is None:
+            return prepare_video(src, self._work_dir, self.busy, self._encoders)
+        self._work_dir.mkdir(parents=True, exist_ok=True)
+        composed = self._work_dir / f"{src.stem}-pip-{secrets.token_hex(4)}.mp4"
+        try:
+            if not compose_pip(src, inset, composed, self.busy):
+                log.warning("prep_video_pip_failed source=%s : caméra en grand seule", src.name)
+                composed.unlink(missing_ok=True)
+                return prepare_video(src, self._work_dir, self.busy, self._encoders)
+            prepared = prepare_video(composed, self._work_dir, self.busy, self._encoders)
+        except BaseException:
+            composed.unlink(missing_ok=True)
+            raise
+        if prepared.path == composed:
+            prepared.temporary = True  # pas d'encodeur H.264 : la composition mp4v part telle quelle
+        else:
+            composed.unlink(missing_ok=True)
+        return prepared
 
     def _log_sent(self, order_id: str, entry: dict[str, Any], upload_s: float, outcome: str) -> None:
         # Remplace la mesure du lot 0 : taille brute, taille envoyée, durée, temps de réencodage.

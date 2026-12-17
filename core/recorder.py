@@ -70,6 +70,7 @@ from .storage import (
     sanitize_order_id,
 )
 
+TAIL_S = 1.0  # seconde retirée en fin de fichier quand le scan suivant arrête l'enregistrement
 _QR_ERROR_THRESHOLD = 10  # Consecutive decode exceptions before disabling QR/Data Matrix
 _DMTX_TIMEOUT_MS = 50  # Réduit du défaut (souvent 200ms+) pour ne pas throttler le thread de capture
 
@@ -84,11 +85,11 @@ class RecorderEvent:
 
 
 def list_cameras(
-    max_index: int = 10, skip_index: int | None = None
+    max_index: int = 10, skip: "set[int] | frozenset[int]" = frozenset()
 ) -> list[tuple[int, int | None, int | None]]:
     """Sonde les index caméra 0..max_index en les ouvrant brièvement.
 
-    `skip_index` (l'index déjà utilisé par le Recorder actif) est exclu de la
+    `skip` (les index déjà ouverts : caméra 1, caméra 2, aperçu) est exclu de la
     sonde : le rouvrir via DirectShow/MSMF pendant qu'un autre handle du même
     périphérique est déjà ouvert casse le flux de capture en cours (constaté :
     ouvrir les Paramètres coupait la caméra jusqu'au redémarrage de l'app).
@@ -115,7 +116,7 @@ def list_cameras(
 
     try:
         for idx in range(max_index + 1):
-            if skip_index is not None and idx == skip_index:
+            if idx in skip:
                 found.append((idx, None, None))
                 continue
 
@@ -184,6 +185,230 @@ def list_cameras(
     return found
 
 
+SIZES = {720: (1280, 720), 1080: (1920, 1080)}
+
+
+def open_camera(index: int) -> "cv2.VideoCapture | SimulatedCamera | None":
+    """Ouvre la caméra (DirectShow puis Media Foundation sous Windows), MJPEG, tampon d'une image."""
+    if simulation_mode():
+        return SimulatedCamera()
+    if os.name == "nt":
+        cap = None
+        for api in (cv2.CAP_DSHOW, cv2.CAP_MSMF, None):
+            probe = cv2.VideoCapture(index) if api is None else cv2.VideoCapture(index, api)
+            if probe.isOpened():
+                cap = probe
+                break
+            try:
+                probe.release()
+            except Exception:
+                pass
+    else:
+        cap = cv2.VideoCapture(index)
+    if cap is None or not cap.isOpened():
+        if cap is not None:
+            cap.release()
+        return None
+    for prop, value in (
+        (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")),  # 30 i/s en HD, et bande passante USB réduite (2 caméras)
+        (cv2.CAP_PROP_BUFFERSIZE, 1),  # toujours l'image la plus fraîche
+    ):
+        try:
+            cap.set(prop, value)
+        except Exception:
+            pass
+    return cap
+
+
+def _set_size(cap: object, height: int) -> tuple[int, int]:
+    width, height = SIZES[height]
+    try:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)  # type: ignore[attr-defined]
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    if os.name == "nt":  # images noires pendant l'initialisation
+        for _ in range(5):
+            cap.read()  # type: ignore[attr-defined]
+    ok, frame = cap.read()  # type: ignore[attr-defined]
+    if ok and frame is not None:
+        return int(frame.shape[1]), int(frame.shape[0])
+    return width, height
+
+
+def _measure_fps(cap: object, frames: int = 12, limit_s: float = 0.8) -> float:
+    start = time.time()
+    n = 0
+    while n < frames and time.time() - start < limit_s:
+        ok, _ = cap.read()  # type: ignore[attr-defined]
+        if not ok:
+            break
+        n += 1
+    span = time.time() - start
+    return n / span if span > 0 and n > 1 else 0.0
+
+
+def choose_resolution(cap: object, pref: int) -> tuple[tuple[int, int], bool | None]:
+    """Taille d'image de la caméra et « tient le 1080p ? » (None : pas essayé).
+
+    `pref` 720 ou 1080 : imposé (la caméra peut l'ignorer). 0 = auto : 1080p si la caméra le donne
+    à 25 i/s au moins ; sinon 720p, sauf si le 720p n'est pas plus rapide (c'est alors la lumière
+    qui limite le débit, pas la caméra).
+    """
+    if pref == 720:
+        return _set_size(cap, 720), None
+    size = _set_size(cap, 1080)
+    holds = size[1] >= 1080
+    if pref == 1080 or not holds:
+        return (size if holds or pref == 1080 else _set_size(cap, 720)), holds
+    fps_1080 = _measure_fps(cap)
+    if fps_1080 >= 25:
+        return size, True
+    size_720 = _set_size(cap, 720)
+    if _measure_fps(cap) >= 1.3 * max(fps_1080, 1.0):
+        return size_720, False
+    return _set_size(cap, 1080), True
+
+
+def _offer(q: "queue.Queue[tuple[np.ndarray, float] | None]", item: tuple[np.ndarray, float]) -> None:
+    """Dépose une image pour l'écriture ; file pleine : la plus ancienne part."""
+    try:
+        q.put_nowait(item)
+    except queue.Full:
+        try:
+            q.get_nowait()
+            q.put_nowait(item)
+        except (queue.Empty, queue.Full):
+            return
+
+
+def camera2_path(main_path: Path) -> Path:
+    """Fichier de la 2e caméra, à côté de celui de la 1re : 123456_1.mp4 → 123456_1-cam2.mp4."""
+    return main_path.with_name(main_path.stem + "-cam2.mp4")
+
+
+class SecondCamera:
+    """2e caméra (vue d'ensemble) : filme seulement, jamais de lecture de QR.
+
+    Son thread est à part : débranchée, elle ne touche ni la caméra principale ni son
+    enregistrement ; elle prévient (`camera2` lost/back) et se rouvre toute seule.
+    """
+
+    RETRY_S = 5.0
+
+    def __init__(self, index: int, events: "queue.Queue[RecorderEvent]", height_pref: int = 0) -> None:
+        self.index = index
+        self.events = events
+        self._height_pref = height_pref
+        self.resolution: tuple[int, int] | None = None
+        self.supports_1080: bool | None = None
+        self.ok = False
+        self._warned = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._latest: np.ndarray | None = None
+        self._frame_times: deque[float] = deque(maxlen=90)
+        self._queue: queue.Queue[tuple[np.ndarray, float] | None] | None = None
+        self._writer_thread: threading.Thread | None = None
+        self._control: dict[str, float | bool] | None = None
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="tmo_capture_cam2", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.stop_recording(time.time(), wait=True)
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+
+    def get_latest_frame(self) -> np.ndarray | None:
+        with self._lock:
+            return None if self._latest is None else self._latest.copy()
+
+    def fps(self) -> float:
+        times = self._frame_times
+        if len(times) < 10 or times[-1] <= times[0]:
+            return 30.0
+        return max(5.0, min(60.0, (len(times) - 1) / (times[-1] - times[0])))
+
+    def _signal(self, ok: bool) -> None:
+        if ok != self.ok:
+            self.ok = ok
+            log.warning("camera2_%s index=%d", "back" if ok else "lost", self.index)
+            self.events.put(RecorderEvent(type="camera2", message="back" if ok else "lost"))
+
+    def _run(self) -> None:
+        cap = None
+        try:
+            while not self._stop.is_set():
+                if cap is None:
+                    cap = open_camera(self.index)
+                    if cap is None:
+                        if self.ok or not self._warned:  # absente dès le lancement : un seul avertissement
+                            self._warned = True
+                            self.ok = True
+                            self._signal(False)
+                        self._stop.wait(self.RETRY_S)
+                        continue
+                    self.resolution, self.supports_1080 = choose_resolution(cap, self._height_pref)
+                    log.info("camera2_resolution index=%d size=%dx%d", self.index, *self.resolution)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    self._signal(False)
+                    # Le fichier de la 2e caméra s'arrête là : repris en cours de route, il se décalerait.
+                    self.stop_recording(time.time())
+                    cap.release()
+                    cap = None
+                    self._stop.wait(self.RETRY_S)
+                    continue
+                now = time.time()
+                self._signal(True)
+                self._frame_times.append(now)
+                with self._lock:
+                    self._latest = frame
+                    q = self._queue
+                if q is not None:
+                    _offer(q, (frame, now))
+        finally:
+            if cap is not None:
+                cap.release()
+
+    def start_recording(self, path: Path, t0: float) -> None:
+        """Démarre le fichier de la 2e caméra, calé sur le même instant de départ que la 1re."""
+        if not self.ok or self.resolution is None:
+            return  # débranchée : la 1re caméra enregistre seule
+        frame = self.get_latest_frame()
+        if frame is None:
+            return
+        fps = self.fps()
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (frame.shape[1], frame.shape[0]))
+        if not writer.isOpened():
+            log.warning("camera2_writer_open_failed path=%s", path)
+            return
+        control: dict[str, float | bool] = {"t0": t0, "tail_buffer_frames": max(1, int(round(fps))), "target_fps": fps}
+        q: queue.Queue[tuple[np.ndarray, float] | None] = queue.Queue(maxsize=120)
+        t = threading.Thread(target=Recorder._writer_loop, args=(writer, q, control), name="tmo_writer_cam2", daemon=True)
+        t.start()
+        with self._lock:
+            self._queue, self._writer_thread, self._control = q, t, control
+        log.info("camera2_recording_started path=%s", path)
+
+    def stop_recording(self, end_ts: float, wait: bool = False) -> None:
+        """Arrête au même instant de fin que la 1re caméra (`end_ts`)."""
+        with self._lock:
+            q, t, control = self._queue, self._writer_thread, self._control
+            self._queue = self._writer_thread = self._control = None
+        if q is None or control is None:
+            return
+        control["end_ts"] = end_ts
+        Recorder._enqueue_sentinel(q)
+        if wait and t is not None:
+            t.join(timeout=5)
+
+
 class Recorder:
     def __init__(
         self,
@@ -193,18 +418,19 @@ class Recorder:
         scan_roi_percent: int = 90,
         qr_brightness: int = 0,
         qr_contrast: float = 1.0,
-        camera_width: int = 1280,
-        camera_height: int = 720,
+        camera_height: int = 0,
         scan_enabled: bool = True,
+        camera2_index: int = -1,
+        camera2_height: int = 0,
     ) -> None:
         self.camera_index = camera_index
         self.camera_flip = str(camera_flip or "none").strip().lower()
         self.output_dir = output_dir or default_output_dir()
 
-        # Requested capture resolution (best-effort — the camera may ignore it).
-        # 1280x720 + MJPG unlocks 30fps on most webcams (incl. Logitech C270).
-        self._requested_width = int(camera_width)
-        self._requested_height = int(camera_height)
+        # Hauteur voulue : 720, 1080 ou 0 (auto, voir choose_resolution). MJPEG dans tous les cas.
+        self._height_pref = int(camera_height)
+        self.resolution: tuple[int, int] | None = None
+        self.supports_1080: bool | None = None
 
         self.events: queue.Queue[RecorderEvent] = queue.Queue()
 
@@ -282,6 +508,19 @@ class Recorder:
         self._dmtx_scan_interval = 5
 
         self._camera_read_fail_last_log: float = 0.0
+
+        self.camera2: SecondCamera | None = None
+        self.set_camera2(camera2_index, camera2_height, start=False)
+
+    def set_camera2(self, index: int, height_pref: int = 0, start: bool = True) -> None:
+        """Change ou retire la 2e caméra sans toucher à la 1re (-1 = aucune)."""
+        old, self.camera2 = self.camera2, None
+        if old is not None:
+            old.stop()
+        if index >= 0 and index != self.camera_index:
+            self.camera2 = SecondCamera(index, self.events, height_pref)
+            if start:
+                self.camera2.start()
 
     @property
     def qr_available(self) -> bool:
@@ -400,51 +639,13 @@ class Recorder:
 
         self._stop_event.clear()
 
-        if simulation_mode():
-            cap = SimulatedCamera()
-        elif os.name == "nt":
-            cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
-            if not cap.isOpened():
-                try:
-                    cap.release()
-                except Exception:
-                    pass
-                cap = cv2.VideoCapture(self.camera_index, cv2.CAP_MSMF)
-            if not cap.isOpened():
-                try:
-                    cap.release()
-                except Exception:
-                    pass
-                cap = cv2.VideoCapture(self.camera_index)
-        else:
-            cap = cv2.VideoCapture(self.camera_index)
-        if not cap.isOpened():
+        cap = open_camera(self.camera_index)
+        if cap is None:
             log.error("camera_open_failed index=%d", self.camera_index)
             self.events.put(RecorderEvent(type="error", message="camera_open_failed"))
             return
-
-        # Camera tuning for low-latency QR detection (best-effort — silently
-        # ignored by cameras/backends that don't support a given property).
-        try:
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # 30fps in HD
-        except Exception:
-            pass
-        try:
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._requested_width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._requested_height)
-        except Exception:
-            pass
-        try:
-            # Keep only the freshest frame — drops the internal buffer lag that
-            # otherwise adds several frames of delay between scan and detection.
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:
-            pass
-
-        # Drain initial frames — Windows cameras often return black frames during init
-        if os.name == "nt":
-            for _ in range(5):
-                cap.read()
+        self.resolution, self.supports_1080 = choose_resolution(cap, self._height_pref)
+        log.info("camera_resolution index=%d size=%dx%d", self.camera_index, *self.resolution)
 
         fps = cap.get(cv2.CAP_PROP_FPS)
         if fps and fps > 1:
@@ -487,9 +688,13 @@ class Recorder:
             daemon=True,
         )
         self._capture_thread.start()
+        if self.camera2 is not None:
+            self.camera2.start()
 
     def stop(self, reason: str = "close") -> None:
         self._stop_event.set()
+        if self.camera2 is not None:
+            self.camera2.stop()
 
         if self._capture_thread is not None:
             self._capture_thread.join(timeout=2)
@@ -518,14 +723,22 @@ class Recorder:
             self._writer_thread = None
             self._writer_control = None
 
+        # Même instant de fin pour les deux caméras ; scan suivant (drop_tail) : la dernière
+        # seconde, où l'on montre déjà le ticket suivant, est retirée des deux fichiers.
+        end_ts = time.time() - (TAIL_S if drop_tail else 0.0)
         if control is not None:
             try:
                 control["drop_tail"] = bool(drop_tail)
+                control["end_ts"] = end_ts
             except Exception:
                 pass
 
         if q is not None:
             self._enqueue_sentinel(q)
+
+        cam2 = self.camera2
+        if cam2 is not None:
+            cam2.stop_recording(end_ts, wait=wait)
 
         if wait and t is not None:
             t.join(timeout=5)
@@ -559,8 +772,10 @@ class Recorder:
             self.events.put(RecorderEvent(type="error", message="video_writer_open_failed"))
             return
 
-        tail_buffer_frames = max(1, int(round(target_fps * 1.0)))
+        t0 = time.time()
+        tail_buffer_frames = max(1, int(round(target_fps * TAIL_S)))
         control: dict[str, float | bool] = {
+            "t0": t0,
             "drop_tail": False,
             "tail_buffer_frames": int(tail_buffer_frames),
             "target_fps": float(target_fps),
@@ -583,6 +798,9 @@ class Recorder:
             self._writer_control = control
 
         t.start()
+        cam2 = self.camera2
+        if cam2 is not None:
+            cam2.start_recording(camera2_path(path), t0)
         self._beep()
 
         log.info(
@@ -669,21 +887,8 @@ class Recorder:
         with self._recording_lock:
             q = self._writer_queue
 
-        if q is None:
-            return
-
-        payload = (frame, time.time())
-        try:
-            q.put_nowait(payload)
-        except queue.Full:
-            try:
-                _ = q.get_nowait()
-            except queue.Empty:
-                return
-            try:
-                q.put_nowait(payload)
-            except queue.Full:
-                return
+        if q is not None:
+            _offer(q, (frame, time.time()))
 
     def _process_scan_candidates(self, candidates: list[str]) -> bool:
         """Parse une liste de valeurs décodées (QR ou Data Matrix) et déclenche
@@ -926,8 +1131,8 @@ class Recorder:
 
         return frame
 
+    @staticmethod
     def _writer_loop(
-        self,
         writer: cv2.VideoWriter,
         q: queue.Queue[tuple[np.ndarray, float] | None],
         control: dict[str, float | bool],
@@ -954,11 +1159,14 @@ class Recorder:
         # Cadence constante : chaque frame occupe autant de slots que sa durée réelle
         # le demande. Garantit que la durée du MP4 == durée réelle filmée, même si
         # le débit caméra varie (auto-exposition) pendant l'enregistrement.
-        first_ts: float | None = None
+        # `t0` : instant de départ commun aux deux caméras (la 1re image comble l'écart).
+        t0 = control.get("t0")
+        first_ts: float | None = float(t0) if t0 else None
         frames_written = 0
+        last_frame: np.ndarray | None = None
 
         def _write_frame(frame: np.ndarray, frame_ts: float) -> None:
-            nonlocal first_ts, frames_written
+            nonlocal first_ts, frames_written, last_frame
             try:
                 try:
                     ts = datetime.fromtimestamp(float(frame_ts)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1004,6 +1212,7 @@ class Recorder:
                 for _ in range(repeats):
                     writer.write(frame)
                 frames_written += repeats
+                last_frame = frame
             except Exception:
                 return
 
@@ -1027,7 +1236,18 @@ class Recorder:
         except Exception:
             drop_tail = False
 
-        if not drop_tail:
+        end_ts = control.get("end_ts")
+        if end_ts is not None:
+            # Fin commune aux deux caméras : images jusqu'à `end_ts`, puis la dernière tenue
+            # jusqu'à cet instant (3 s au plus : caméra coupée, le fichier s'arrête là).
+            for f, ts in buffer:
+                if ts <= float(end_ts):
+                    _write_frame(f, ts)
+            if last_frame is not None and first_ts is not None:
+                end_slot = int(round((float(end_ts) - first_ts) / frame_interval)) + 1
+                for _ in range(max(0, min(max_repeats, end_slot - frames_written))):
+                    writer.write(last_frame)
+        elif not drop_tail:
             while buffer:
                 f, ts = buffer.popleft()
                 _write_frame(f, ts)
@@ -1037,7 +1257,8 @@ class Recorder:
         except Exception:
             return
 
-    def _enqueue_sentinel(self, q: queue.Queue[tuple[np.ndarray, float] | None]) -> None:
+    @staticmethod
+    def _enqueue_sentinel(q: queue.Queue[tuple[np.ndarray, float] | None]) -> None:
         while True:
             try:
                 q.put_nowait(None)
