@@ -814,7 +814,7 @@ class OverlayWindow(ctk.CTkToplevel):
             font=("Arial", 22, "bold"), anchor="w", padx=12, height=44,
         ).grid(row=row, column=0, sticky="ew", padx=6, pady=(6, 0))
         if detail:
-            ctk.CTkLabel(frame, text=detail, text_color="#d1d5db", font=("Arial", 14), anchor="w").grid(
+            ctk.CTkLabel(frame, text=_fit(detail, 52), text_color="#d1d5db", font=("Arial", 14), anchor="w").grid(
                 row=row + 1, column=0, sticky="ew", padx=12, pady=(2, 0)
             )
 
@@ -837,7 +837,7 @@ class OverlayWindow(ctk.CTkToplevel):
             shown = rows[start : start + self._MAX_ROWS]
             for i, r in enumerate(shown, start=1):
                 mark, bg, fg = self._ROW_STYLE.get(r.state, self._ROW_STYLE["todo"])
-                text = f"{mark}  {r.name}" + (f"  ·  {r.size}" if r.size else "") + f"   {r.qty_text}"
+                text = f"{mark}  {_fit(r.name, 30)}" + (f"  ·  {r.size}" if r.size else "") + f"   {r.qty_text}"
                 ctk.CTkLabel(
                     frame, text=text, fg_color=bg, text_color=fg, corner_radius=6,
                     font=("Arial", 15, "bold" if r.state == "current" else "normal"), anchor="w", padx=10, height=30,
@@ -1177,6 +1177,11 @@ class DeadManSwitchDialog(ctk.CTkToplevel):
 UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 
 
+def _fit(text: str, limit: int) -> str:
+    """Coupe un libellé trop long pour l'overlay (460 px) au lieu de le laisser déborder."""
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def _beep_for(tone: str) -> None:
     """Bip court pour un OK, long et grave pour un refus (Windows seulement, sans bloquer)."""
     if os.name != "nt":
@@ -1203,7 +1208,8 @@ class TmoApp(ctk.CTk):
         self.site_url = config.site_url.strip() or None
 
         self.title("TMO (SIMULATION, labo)" if simulation_mode() else "TMO")
-        self.geometry("1024x720")
+        # Simulateur : TMO en bas à gauche, la table de préparation virtuelle à droite.
+        self.geometry("460x500+20+470" if simulation_mode() else "1024x720")
         self.after(150, self._bring_to_front)
 
         self.grid_rowconfigure(0, weight=1)
@@ -1327,6 +1333,8 @@ class TmoApp(ctk.CTk):
             self._overlay_window.set_status(self.status_label.cget("text"))
         except Exception:
             self._overlay_window = None
+
+        self._sim_table = self._open_sim_table()
 
         self.after(10, self._update_frame)
         self.after(100, self._poll_events)
@@ -1653,6 +1661,26 @@ class TmoApp(ctk.CTk):
     # Informe sans bloquer : une panne du site affiche « Contrôle indisponible »,
     # la vidéo et l'impression continuent comme avant.
 
+    def _open_sim_table(self):
+        """Simulateur Mac seulement (TMO_SIMULATION=1 et scénario fourni par le lanceur)."""
+        path = os.environ.get("TMO_SIM_SCENARIO", "")
+        if not simulation_mode() or not path:
+            return None
+        try:
+            from core.sim_table import SimTable, load_scenario
+
+            return SimTable(
+                self,
+                load_scenario(path),
+                scan=self._start_from_raw,
+                action=self._hotkeys.actions.put,
+                recording_order=lambda: self.recorder.recording_order_id,
+                site_url=self.site_url or "",
+            )
+        except Exception as e:
+            log.error("sim_table_failed error=%s", e)
+            return None
+
     def _product_check_enabled(self) -> bool:
         return bool(self.site_url and self.config.video_key_id and self.config.video_key_protected)
 
@@ -1666,6 +1694,8 @@ class TmoApp(ctk.CTk):
         if not self._product_check_enabled() or self._overlay_window is None:
             return
         self._overlay_window.show_check_message(order_id, "Chargement des articles…", "bleu")
+        if self._sim_table is not None:
+            self._sim_table.on_message("Chargement des articles…", "bleu")
         link = self._make_site_link()
 
         def _load() -> None:
@@ -1695,6 +1725,8 @@ class TmoApp(ctk.CTk):
                     continue
                 if not isinstance(lines, list):
                     self._overlay_window.show_check_message(order_id, "Contrôle indisponible", "ambre")
+                    if self._sim_table is not None:
+                        self._sim_table.on_message("Contrôle indisponible", "ambre")
                     continue
                 self._check = OrderCheck(order_id, lines)
                 self._show_check(self._check.prompt())
@@ -1734,6 +1766,8 @@ class TmoApp(ctk.CTk):
             ).start()
             _beep_for(verdict.tone)
         self._overlay_window.show_check(check.order_id, check.pieces_done, check.pieces_total, check.rows(), verdict)
+        if self._sim_table is not None:
+            self._sim_table.on_verdict(check.order_id, verdict.title, verdict.tone, bool(verdict.result), verdict.detail)
         if self._check_after_id is not None:
             try:
                 self.after_cancel(self._check_after_id)

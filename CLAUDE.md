@@ -139,7 +139,7 @@ Fichier : `%APPDATA%\TMO\config.json` (Windows) / `~/.config/TMO/config.json` (L
 
 Labo : `TMO_VIDEO_DEV=1` autorise `http://localhost:81xx` pour la vidéo à la demande (variable d'environnement seulement).
 
-Simulateur Mac : `TMO_SIMULATION=1` (variable d'environnement seulement) : caméra simulée (`core/recorder.py::SimulatedCamera`, rien n'est filmé), page commande ouverte derrière TMO (`open -g`), Valider/Suivant aussi sur Ctrl+Shift+V/S dans la fenêtre (hors Windows). Lanceur : `~/Downloads/UC/simulateur-preparation-2026-12-17/`.
+Simulateur Mac : `TMO_SIMULATION=1` (variable d'environnement seulement) : caméra simulée (`core/recorder.py::SimulatedCamera`, rien n'est filmé), page commande ouverte derrière TMO (`open -g`), Valider/Suivant aussi sur Ctrl+Shift+V/S dans la fenêtre (hors Windows). Avec `TMO_SIM_SCENARIO` (JSON écrit par le lanceur), `core/sim_table.py` ouvre une table de préparation virtuelle : ticket et articles cliquables (pièges compris), un clic passe par `_start_from_raw` comme la douchette. Lanceur : `~/Downloads/UC/simulateur-preparation-2026-12-17/`.
 
 Toutes les clés sont surchargeables par variables d'environnement `TMO_*`.
 
