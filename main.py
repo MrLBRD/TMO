@@ -1495,7 +1495,7 @@ class TmoApp(ctk.CTk):
 
     def _ready_status_text(self) -> str:
         if self.config.input_mode == "external_scanner_keyboard":
-            return "Prêt (douchette clavier — caméra en film uniquement)"
+            return "Prêt : douchette clavier, caméra qui filme"
         if self.config.input_mode == "external_scanner_serial":
             if self._serial_scanner is not None:
                 return f"Prêt (douchette série sur {self.config.scanner_serial_port})"
