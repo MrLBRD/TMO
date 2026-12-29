@@ -267,7 +267,7 @@ def download_update(
 
     if not verify_sha256_signature(sha256_bytes, signature, UPDATE_SIGNING_PUBLIC_KEY):
         log.error("update_signature_invalid")
-        return False, "Signature de la mise à jour invalide — installation refusée"
+        return False, "Signature de la mise à jour invalide, installation refusée"
 
     try:
         expected_hash = sha256_bytes.decode("ascii").strip().split()[0].lower()
@@ -314,7 +314,7 @@ def download_update(
         if actual_hash != expected_hash:
             log.error("update_integrity_failed expected=%s actual=%s", expected_hash, actual_hash)
             _discard()
-            return False, "Vérification d'intégrité échouée — installateur potentiellement altéré"
+            return False, "Vérification d'intégrité échouée : installateur potentiellement altéré"
 
         log.info("update_download_complete path=%s bytes=%d", installer_path, downloaded)
         _verified_installers[installer_path] = expected_hash
@@ -365,7 +365,7 @@ def run_installer(installer_path: str, silent: bool = False) -> tuple[bool, str]
     try:
         if expected is None or _file_sha256(installer_path) != expected:
             log.error("update_installer_unverified")
-            return False, "Installateur non vérifié — installation refusée"
+            return False, "Installateur non vérifié, installation refusée"
     except OSError:
         return False, "Fichier d'installation non trouvé"
 

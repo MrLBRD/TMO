@@ -1,5 +1,12 @@
 # Changelog TMO
 
+## [Non publié]
+
+### Modifié
+
+- Plus de tiret long dans les textes affichés (application, extension Chrome), avec un test de garde.
+- Dépendances à jour (numpy 2.6.0, filelock, platformdirs, pygments, action-gh-release 3.1.1).
+
 ## [1.5.1] - 2026-12-17
 
 ### Ajouté

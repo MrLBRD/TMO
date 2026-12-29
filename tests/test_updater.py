@@ -199,7 +199,7 @@ class TestRunInstaller:
     def test_unknown_file_refused(self, tmp_path):
         f = tmp_path / "TMO_Setup.exe"
         f.write_bytes(b"MZ")
-        assert updater.run_installer(str(f)) == (False, "Installateur non vérifié — installation refusée")
+        assert updater.run_installer(str(f)) == (False, "Installateur non vérifié, installation refusée")
 
     def test_file_modified_after_download_refused(self, release, monkeypatch):
         launched = []

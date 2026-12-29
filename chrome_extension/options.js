@@ -151,7 +151,7 @@ function checkGlobalShortcut() {
         globalCheckEl.className = "diverges";
         globalCheckEl.appendChild(
           document.createTextNode(
-            "Aucun raccourci global n'est assigné dans Chrome — le déclenchement hors focus ne fonctionnera pas tant qu'il n'est pas réglé."
+            "Aucun raccourci global n'est assigné dans Chrome : le déclenchement hors focus ne fonctionnera pas tant qu'il n'est pas réglé."
           )
         );
         appendOpenShortcutsButton(globalCheckEl, focusedLabel);
@@ -214,11 +214,11 @@ async function renderDiagnostic() {
   diagLine(`Onglets wc-better-management ouverts : ${orderTabs.length} (sur ${windowCount} fenêtre(s))`, orderTabs.length > 1);
   diagLine(`Onglets suivis par l'extension : ${Object.keys(tracked).length}`);
   if (!report) {
-    diagLine("Aucun passage de nettoyage enregistré — l'extension n'a encore jamais tourné dans ce profil.", true);
+    diagLine("Aucun passage de nettoyage enregistré : l'extension n'a encore jamais tourné dans ce profil.", true);
     return;
   }
   diagLine(
-    `Dernier nettoyage : ${new Date(report.at).toLocaleString()} (${report.reason}) — ` +
+    `Dernier nettoyage : ${new Date(report.at).toLocaleString()} (${report.reason}) : ` +
       `${report.found} onglet(s) TMO trouvé(s), ${report.closed} fermé(s)`
   );
   for (const err of report.errors || []) diagLine(`Erreur : ${err}`, true);
