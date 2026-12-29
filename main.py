@@ -269,8 +269,8 @@ class ConfigWindow(ctk.CTkToplevel):
         )
         self._input_mode_labels = {
             "camera": "Caméra (QR/DataMatrix intégré)",
-            "external_scanner_keyboard": "Douchette USB — mode clavier (HID)",
-            "external_scanner_serial": "Douchette USB — mode port série (USB-COM)",
+            "external_scanner_keyboard": "Douchette USB : mode clavier (HID)",
+            "external_scanner_serial": "Douchette USB : mode port série (USB-COM)",
         }
         self._input_mode_values = {v: k for k, v in self._input_mode_labels.items()}
         self.input_mode_var = tk.StringVar(
@@ -359,7 +359,7 @@ class ConfigWindow(ctk.CTkToplevel):
         self.preview_label = ctk.CTkLabel(self._scroll, text="En attente de la caméra...", width=560, height=315)
         self.preview_label.grid(row=16, column=0, columnspan=3, padx=12, pady=(6, 0))
         ctk.CTkLabel(
-            self._scroll, text="Aperçu niveaux de gris — image exacte analysée par le scanner QR",
+            self._scroll, text="Aperçu niveaux de gris : image exacte analysée par le scanner QR",
             font=("Arial", 11), text_color="#9ca3af",
         ).grid(row=17, column=0, columnspan=3, padx=12, pady=(2, 4))
 
@@ -449,19 +449,19 @@ class ConfigWindow(ctk.CTkToplevel):
 
     def _refresh_serial_ports(self, preselect: str | None = None) -> None:
         ports = list_serial_ports()
-        values = [f"{device} — {desc}" for device, desc in ports] or ["(aucun détecté)"]
+        values = [f"{device} ({desc})" for device, desc in ports] or ["(aucun détecté)"]
         self.serial_port_menu.configure(values=values)
 
         target = preselect if preselect is not None else self._serial_port_device()
         for device, desc in ports:
             if device == target:
-                self.serial_port_var.set(f"{device} — {desc}")
+                self.serial_port_var.set(f"{device} ({desc})")
                 return
         self.serial_port_var.set(values[0])
 
     def _serial_port_device(self) -> str:
-        # "COM5 — USB Serial Device (COM5)" -> "COM5"
-        return self.serial_port_var.get().split(" — ", 1)[0].strip()
+        # "COM5 (USB Serial Device (COM5))" -> "COM5"
+        return self.serial_port_var.get().split(" (", 1)[0].strip()
 
     def _on_slider_change(self, _=None) -> None:
         roi = int(self.roi_var.get())
@@ -593,7 +593,7 @@ class ConfigWindow(ctk.CTkToplevel):
                 time.sleep(0.05)
 
             if not frames:
-                self.after(0, lambda: self._calibration_failed("Aucune frame capturée — caméra active ?"))
+                self.after(0, lambda: self._calibration_failed("Aucune frame capturée, caméra active ?"))
                 return
 
             self.after(0, lambda n=len(frames): self.calibration_label.configure(
@@ -610,7 +610,7 @@ class ConfigWindow(ctk.CTkToplevel):
 
             if score == 0:
                 self.after(0, lambda: self._calibration_failed(
-                    "Aucun QR code détecté — cadrez un QR code et réessayez"
+                    "Aucun QR code détecté : cadrez un QR code et réessayez"
                 ))
             else:
                 self.after(0, lambda: self._calibration_done(b, c, score, len(frames)))
@@ -631,7 +631,7 @@ class ConfigWindow(ctk.CTkToplevel):
         self._on_slider_change()
         pct = int(score / total * 100)
         self.calibration_label.configure(
-            text=f"Réglages optimaux trouvés — {pct}% de détection ({score}/{total} frames) — pensez à Enregistrer",
+            text=f"Réglages optimaux trouvés : {pct}% de détection ({score}/{total} frames). Pensez à Enregistrer",
             text_color="#10b981",
         )
         self.calibrate_button.configure(state="normal", text="Calibrer")
@@ -1513,7 +1513,7 @@ class TmoApp(ctk.CTk):
         if self.config.input_mode == "external_scanner_serial":
             if self._serial_scanner is not None:
                 return f"Prêt (douchette série sur {self.config.scanner_serial_port})"
-            return "Prêt (douchette série — port non connecté)"
+            return "Prêt (douchette série, port non connecté)"
         if not self.recorder.qr_available:
             return "Prêt (QR indisponible)"
         backend = self.recorder.qr_backend
@@ -1811,7 +1811,7 @@ class TmoApp(ctk.CTk):
             if cfg.input_mode == "external_scanner_keyboard":
                 placeholder = "Scannez (douchette clavier) ou saisissez l'ID commande"
             elif cfg.input_mode == "external_scanner_serial":
-                placeholder = "Scannez avec la douchette série — ID commande"
+                placeholder = "Scannez avec la douchette série : ID commande"
             else:
                 placeholder = "ID commande"
             self.manual_entry.configure(placeholder_text=placeholder)
@@ -2095,7 +2095,7 @@ def smoke_test() -> None:
             print(f)
         sys.exit(1)
 
-    print(f"smoke-test OK — {len(checks)} imports verified")
+    print(f"smoke-test OK : {len(checks)} imports verified")
     sys.exit(0)
 
 
