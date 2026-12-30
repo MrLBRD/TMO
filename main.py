@@ -24,6 +24,7 @@ import customtkinter as ctk
 from PIL import Image
 from customtkinter import CTkImage
 import cv2
+import numpy as np
 
 from core import site_client
 from core.config import AppConfig, load_config, log_path, save_config, resolve_output_dir, set_last_run_version
@@ -51,6 +52,13 @@ DISPLAY_WIDTH = 960
 # Résolution par caméra (0 = auto : 1080p si la caméra le tient, sinon 720p). Pas de 4K.
 RESOLUTIONS = {"Auto": 0, "1080p": 1080, "720p": 720}
 DISPLAY_HEIGHT = 540
+
+# Recorder.film_problem -> (grande zone de l'image, fenêtre flottante)
+FILM_PROBLEMS = {
+    "camera": ("Caméra débranchée\nRien n'est filmé", "Rien n'est filmé"),
+    "camera2_only": ("Caméra 1 débranchée\nSeule la caméra 2 filme", "Caméra 2 seule"),
+    "folder": ("Dossier vidéo inaccessible\nRien n'est filmé", "Rien n'est filmé"),
+}
 
 DISK_WARN_FREE_BYTES = 10 * 1024 * 1024 * 1024
 DISK_CRIT_FREE_BYTES = 2 * 1024 * 1024 * 1024
@@ -90,6 +98,15 @@ def resource_path(rel: str) -> str:
     """
     base = getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)
     return str(Path(base) / rel)
+
+
+def _prepare_output_dir(output_dir: Path, retention_days: int) -> None:
+    """Crée le dossier vidéo et le nettoie. Disque absent : TMO marche quand même (voir Recorder._open_files)."""
+    try:
+        ensure_dir(output_dir)
+        clean_old_videos(output_dir=output_dir, retention_days=retention_days)
+    except OSError as e:
+        log.error("video_dir_unavailable dir=%s error=%s", output_dir, e)
 
 
 def _resolution_label(height: int) -> str:
@@ -880,12 +897,13 @@ class OverlayWindow(ctk.CTkToplevel):
         if os.name == "nt":
             self.after(120, self._clickthrough_loop)
 
-    def set_status(self, text: str) -> None:
+    def set_status(self, text: str, problem: str = "") -> None:
+        """`problem` : rien ne s'écrit (voir FILM_PROBLEMS), affiché en rouge à la place de REC ou PRÊT."""
         t = str(text or "").strip()
         order_id: str | None = None
         try:
-            # Only extract order ID from "Enregistrement en cours : XXXXX" format
-            if "Enregistrement en cours" in t and ":" in t:
+            # Only extract order ID from "Enregistrement en cours : XXXXX" / "Préparation en cours : XXXXX"
+            if "en cours" in t and ":" in t:
                 candidate = t.split(":")[-1].strip()
                 candidate = sanitize_order_id(candidate)
                 if is_valid_order_id(candidate):
@@ -894,7 +912,12 @@ class OverlayWindow(ctk.CTkToplevel):
             order_id = None
 
         try:
-            if order_id:
+            self.status_label.configure(font=("Arial", 16 if problem else 24, "bold"))
+            if problem:
+                self._dot.configure(text_color="#9ca3af")
+                self.status_label.configure(text=problem, text_color="#ef4444")
+                self.order_id_label.configure(text=f"📦 {order_id}" if order_id else "", text_color="#fecaca")
+            elif order_id:
                 # Mode enregistrement : Rouge vif + texte clair
                 self._dot.configure(text_color="#ef4444")
                 self.status_label.configure(text="REC", text_color="#ef4444")
@@ -1232,7 +1255,8 @@ class TmoApp(ctk.CTk):
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
-        self.video_label = ctk.CTkLabel(self, text="")
+        self._film_problem = ""
+        self.video_label = ctk.CTkLabel(self, text="", text_color="#ef4444", font=("Arial", 32, "bold"))
         self.video_label.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
 
         bottom = ctk.CTkFrame(self)
@@ -1302,7 +1326,7 @@ class TmoApp(ctk.CTk):
         self.video_status_label.grid(row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 12))
         self._video_events: queue.Queue[Callable[[], None]] = queue.Queue()
         self._pairing = False
-        # Avertissement de la 2e caméra (débranchée) : la 1re continue de filmer.
+        # Avertissement de la 2e caméra (débranchée).
         self.camera2_label = ctk.CTkLabel(bottom, text="", anchor="w", text_color="#f59e0b")
         self.camera2_label.grid(row=6, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 12))
         self._video_jobs = VideoJobs(
@@ -1360,7 +1384,7 @@ class TmoApp(ctk.CTk):
         self.status_label.configure(text=text)
         if self._overlay_window is not None and self._overlay_window.winfo_exists():
             try:
-                self._overlay_window.set_status(text)
+                self._overlay_window.set_status(text, FILM_PROBLEMS.get(self._film_problem, ("", ""))[1])
             except Exception:
                 pass
 
@@ -1417,7 +1441,15 @@ class TmoApp(ctk.CTk):
         if self._closing:
             return
 
+        problem = self.recorder.film_problem
+        if problem != self._film_problem:
+            self._film_problem = problem
+            self.video_label.configure(text=FILM_PROBLEMS.get(problem, ("", ""))[0])
+            self._restore_recording_status()
+
         frame = self.recorder.get_latest_raw_frame()
+        if not self.recorder.camera_ok:
+            frame = np.zeros((DISPLAY_HEIGHT, DISPLAY_WIDTH, 3), dtype=np.uint8)  # jamais une image figée
         if frame is not None:
             try:
                 # Downscale first, then draw overlays on the small frame: cheaper
@@ -1443,34 +1475,37 @@ class TmoApp(ctk.CTk):
             return
 
         try:
-            while True:
-                ev = self.recorder.events.get_nowait()
-                self._handle_event(ev)
-        except queue.Empty:
-            pass
+            try:
+                while True:
+                    ev = self.recorder.events.get_nowait()
+                    self._handle_event(ev)
+            except queue.Empty:
+                pass
 
-        try:
-            self._on_update_result(*self._update_events.get_nowait())
-        except queue.Empty:
-            pass
+            try:
+                self._on_update_result(*self._update_events.get_nowait())
+            except queue.Empty:
+                pass
 
-        try:
-            while True:
-                self._video_events.get_nowait()()
-        except queue.Empty:
-            pass
+            try:
+                while True:
+                    self._video_events.get_nowait()()
+            except queue.Empty:
+                pass
 
-        self._check_dead_man_switch()
-
-        if not self._closing:
-            self.after(20, self._poll_events)  # 20ms for faster event response
+            self._check_dead_man_switch()
+        except Exception:
+            log.exception("poll_events_failed")
+        finally:
+            if not self._closing:
+                self.after(20, self._poll_events)  # 20ms for faster event response
 
     def _handle_event(self, ev: RecorderEvent) -> None:
         if ev.type == "recording_started" and ev.order_id:
             self._video_jobs.notify_recording(True)  # le travail vidéo s'arrête tout de suite
             self._dms_last_reset = time.time()
             self._dismiss_dms_dialog()
-            self._set_status(f"Enregistrement en cours : {ev.order_id}")
+            self._restore_recording_status()
             self.update_idletasks()
             self._open_order_modal(ev.order_id, ev.carrier_code)
             self._start_product_check(ev.order_id)
@@ -1496,7 +1531,7 @@ class TmoApp(ctk.CTk):
 
         elif ev.type == "camera2":
             self.camera2_label.configure(
-                text="" if ev.message == "back" else "Caméra 2 débranchée : la caméra 1 continue de filmer"
+                text="" if ev.message == "back" else "Caméra 2 débranchée"
             )
 
         elif ev.type == "qr_detected":
@@ -1529,7 +1564,8 @@ class TmoApp(ctk.CTk):
     def _restore_recording_status(self) -> None:
         order_id = self.recorder.recording_order_id
         if order_id:
-            self._set_status(f"Enregistrement en cours : {order_id}")
+            what = "Préparation" if self._film_problem else "Enregistrement"
+            self._set_status(f"{what} en cours : {order_id}")
         else:
             self._set_status(self._ready_status_text())
 
@@ -1664,16 +1700,18 @@ class TmoApp(ctk.CTk):
             return
 
         scanner = self._serial_scanner
-        if scanner is not None:
-            try:
-                while True:
-                    raw = scanner.lines.get_nowait()
-                    if raw:
-                        self._start_from_raw(raw, source="scan_serial")
-            except queue.Empty:
-                pass
-
-        self.after(20, self._poll_serial_scanner)
+        try:
+            while scanner is not None:
+                raw = scanner.lines.get_nowait()
+                if raw:
+                    self._start_from_raw(raw, source="scan_serial")
+        except queue.Empty:
+            pass
+        except Exception:
+            log.exception("poll_serial_scanner_failed")
+        finally:
+            if not self._closing:
+                self.after(20, self._poll_serial_scanner)
 
     # --- Scan des produits : TMO transmet, le site juge et affiche ------------------
     # Informe sans bloquer : une panne du site est notée dans tmo.log, la vidéo et
@@ -1758,8 +1796,7 @@ class TmoApp(ctk.CTk):
         self.site_url = cfg.site_url.strip() or None
 
         output_dir = resolve_output_dir(cfg)
-        ensure_dir(output_dir)
-        clean_old_videos(output_dir=output_dir, retention_days=cfg.retention_days)
+        _prepare_output_dir(output_dir, cfg.retention_days)
 
         camera_changed = (
             cfg.camera_index != previous.camera_index
@@ -2035,8 +2072,7 @@ def main() -> None:
     cfg, config_error = load_config()
     output_dir = resolve_output_dir(cfg)
 
-    ensure_dir(output_dir)
-    clean_old_videos(output_dir=output_dir, retention_days=cfg.retention_days)
+    _prepare_output_dir(output_dir, cfg.retention_days)
 
     recorder = Recorder(
         camera_index=cfg.camera_index,

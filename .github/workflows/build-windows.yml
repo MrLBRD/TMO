@@ -73,8 +73,8 @@ jobs:
       - name: Install dependencies (lock haché, pip et PyInstaller compris)
         run: python -m pip install --require-hashes -r requirements.txt
 
-      - name: Test jonction NTFS (rétention, Windows seulement)
-        run: python -m pytest tests/test_storage.py -k junction -v -rs
+      - name: Tests propres à Windows (jonction NTFS, comptage des caméras)
+        run: python -m pytest tests/test_storage.py tests/test_camera_perdue.py -k "junction or camera_count" -v -rs
 
       - name: Build with PyInstaller
         run: pyinstaller TMO.spec

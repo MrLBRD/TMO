@@ -149,6 +149,8 @@ Toutes les clés sont surchargeables par variables d'environnement `TMO_*`.
 
 - **Ne jamais bloquer le thread principal** : toute opération lente passe par un thread daemon ou une queue
 - **L'enregistrement vidéo est prioritaire** : les erreurs navigateur ou stockage ne doivent jamais interrompre un enregistrement en cours
+- **Caméra 1 perdue ou absente** : fermée après 1 s de lectures ratées, rouverte toutes les 5 s (`RETRY_S`) ; la commande continue (page du site, scan des produits) et le film reprend dans un nouveau fichier `{ID}_N.mp4`. « REC » et « Enregistrement en cours » ne s'affichent que si `Recorder.film_problem` est vide ; sinon « Rien n'est filmé » en rouge (fenêtre et overlay). Le fichier d'une commande s'ouvre à la première image, dans le thread de capture ; dossier vidéo inaccessible : même avertissement, nouvel essai toutes les 5 s
+- **Numéros de caméra sous Windows** : une caméra débranchée décale les suivantes ; ne rouvrir que par `reopen_camera()`, qui attend qu'il n'en manque plus
 - **Sécurité fichiers** : `sanitize_order_id()` doit être appelée sur tout ORDER_ID avant usage dans un chemin de fichier
 - **Synchronisation versions** : toujours bumper les 3 fichiers de version ensemble (main.py, installer.iss, manifest.json)
 - **Dead man's switch** : si `max_recording_minutes > 0`, un dialogue de confirmation apparaît à l'expiration — l'enregistrement s'arrête automatiquement après 60s sans réponse

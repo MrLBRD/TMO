@@ -145,7 +145,7 @@ class TestCameraUnplugged:
     def test_unplugged_second_camera_warns_and_closes_its_file_only(self, tmp_path, monkeypatch):
         caps = [_FakeCap(good=40, fps_by_height={720: 200}), _FakeCap(fps_by_height={720: 200})]
         monkeypatch.setattr(recorder_module, "open_camera", lambda i: caps.pop(0) if caps else None)
-        monkeypatch.setattr(SecondCamera, "RETRY_S", 0.05)
+        monkeypatch.setattr(recorder_module, "RETRY_S", 0.05)
         events: queue.Queue[RecorderEvent] = queue.Queue()
         cam = SecondCamera(1, events, height_pref=720)
         cam.start()
@@ -174,7 +174,6 @@ class TestCameraUnplugged:
         try:
             msg = rec.events.get(timeout=2)
             assert (msg.type, msg.message) == ("camera2", "lost")
-            rec._frame_size = (64, 48)
             rec.start_recording("123456")
             for _ in range(10):
                 rec._enqueue_recording_frame(np.zeros((48, 64, 3), dtype=np.uint8))
