@@ -120,7 +120,7 @@ GitHub Actions détecte le tag `v*` → build PyInstaller + Inno Setup → relea
 ### Mise à jour automatique
 
 1. Au lancement (après 5 s) puis toutes les 24 h, l'app interroge l'API GitHub Releases (EXE installé seulement, pas `python main.py`)
-2. Si version distante > `__version__` : téléchargement en arrière-plan, **signature ed25519 du `.sha256` puis SHA256 vérifiés** ; hôtes GitHub seulement, redirections comprises, 512 Mo au plus
+2. Si version distante > `__version__` : téléchargement en arrière-plan, **signature ed25519 du `.sha256`, version signée plus récente, puis SHA256 vérifiés** ; hôtes GitHub seulement, redirections comprises, 512 Mo au plus
 3. Bas de la fenêtre : « Mise à jour vX prête : installée à la fermeture » + bouton **Installer**
 4. **Installer** (refusé pendant un enregistrement) ou fermeture de l'app : enregistrement arrêté, hash revérifié, installateur lancé (`/SILENT` à la fermeture) ; UAC demandé
 5. Échec réseau ou signature : rien d'installé, message court en bas de la fenêtre

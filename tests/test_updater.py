@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+import main
 from core.updater import is_newer_version, parse_version
 
 
@@ -113,23 +114,34 @@ def _keypair():
     return key, base64.b64encode(pub).decode()
 
 
-@pytest.fixture
-def release(monkeypatch):
-    key, pub = _keypair()
-    monkeypatch.setattr(updater, "UPDATE_SIGNING_PUBLIC_KEY", pub)
-    sha = f"{hashlib.sha256(_INSTALLER).hexdigest()}  TMO_Setup.exe".encode()
-    files = {
-        _GH + "TMO_Setup.exe": _INSTALLER,
+def _signed(key: Ed25519PrivateKey, version: str = "  9.9.9") -> dict[str, bytes]:
+    """Fichier de hash et sa signature ; `version` : fin de la ligne, "" pour l'ancien format."""
+    sha = f"{hashlib.sha256(_INSTALLER).hexdigest()}  TMO_Setup.exe{version}".encode()
+    return {
         _GH + "TMO_Setup.exe.sha256": sha,
         _GH + "TMO_Setup.exe.sha256.sig": base64.b64encode(key.sign(sha)),
     }
+
+
+@pytest.fixture
+def signing_key(monkeypatch):
+    key, pub = _keypair()
+    monkeypatch.setattr(updater, "UPDATE_SIGNING_PUBLIC_KEY", pub)
+    return key
+
+
+@pytest.fixture
+def release(monkeypatch, signing_key):
+    files = {_GH + "TMO_Setup.exe": _INSTALLER, **_signed(signing_key)}
     monkeypatch.setattr(updater.requests, "get", lambda url, **kw: _Resp(files[url], url))
     return files
 
 
-def _download():
+def _download(version="9.9.9", current="1.0.0"):
     return updater.download_update(
         _GH + "TMO_Setup.exe",
+        version=version,
+        current_version=current,
         sha256_url=_GH + "TMO_Setup.exe.sha256",
         signature_url=_GH + "TMO_Setup.exe.sha256.sig",
     )
@@ -150,7 +162,9 @@ class TestDownloadUpdateSignature:
         assert not ok and "Signature" in msg
 
     def test_missing_signature_refused(self, release):
-        ok, _ = updater.download_update(_GH + "TMO_Setup.exe", sha256_url=_GH + "TMO_Setup.exe.sha256")
+        ok, _ = updater.download_update(
+            _GH + "TMO_Setup.exe", version="9.9.9", current_version="1.0.0", sha256_url=_GH + "TMO_Setup.exe.sha256"
+        )
         assert not ok
 
     def test_empty_public_key_refused(self, release, monkeypatch):
@@ -164,6 +178,30 @@ class TestDownloadUpdateSignature:
         ok, msg = _download()
         assert not ok and "intégrité" in msg
         assert not (tmp_path / "d").exists()
+
+
+class TestSignedVersion:
+    """Le numéro annoncé est un nom de tag : seule la version signée fait foi."""
+
+    @pytest.mark.parametrize("signed, release_version, current", [
+        ("1.4.0", "9.9.9", "1.5.1"),  # ancien installateur republié sous un numéro plus grand
+        ("1.4.0", "1.4.0", "1.5.1"),  # retour en arrière
+        ("1.5.1", "1.5.1", "1.5.1"),  # même version
+        ("2.0.0", "9.9.9", "1.5.1"),  # plus récente, mais pas celle annoncée
+    ])
+    def test_wrong_version_refused(self, release, signing_key, signed, release_version, current):
+        release.update(_signed(signing_key, f"  {signed}"))
+        ok, msg = _download(release_version, current)
+        assert not ok and signed in msg
+
+    def test_file_signed_without_version_refused(self, release, signing_key):
+        release.update(_signed(signing_key, ""))  # tout ce qui a été signé jusqu'à la 1.5.1
+        ok, msg = _download()
+        assert not ok and "Version absente" in msg
+
+    def test_next_version_accepted(self, release, signing_key):
+        release.update(_signed(signing_key, "  1.5.10"))
+        assert _download("1.5.10", "1.5.9")[0]
 
 
 class TestDownloadUpdateHostsAndSize:
@@ -261,6 +299,7 @@ class TestReleaseSigningScript:
         sha.write_bytes(b"abc  TMO_Setup.exe")
         out = release_signing.sign(sha, base64.b64encode(raw).decode())
         assert updater.verify_sha256_signature(sha.read_bytes(), out.read_bytes(), pub)
+        assert sha.read_text().split() == ["abc", "TMO_Setup.exe", main.__version__]  # hash en tête : lu par la 1.5.1
 
     def test_sign_refuses_key_not_matching_embedded(self, monkeypatch, tmp_path):
         import release_signing

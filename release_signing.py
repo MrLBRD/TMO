@@ -6,14 +6,17 @@
         UPDATE_SIGNING_PUBLIC_KEY, core/updater.py).
 
     python release_signing.py sign dist/TMO_Setup.exe.sha256
-        CI : lit la clé privée dans TMO_SIGNING_KEY, écrit <fichier>.sig
-        (signature base64) puis la vérifie avec la clé publique embarquée.
+        CI : ajoute la version du code au fichier (« <hash>  TMO_Setup.exe  1.5.2 » : les postes
+        refusent une version signée plus ancienne ; jusqu'à la 1.5.1 ils ne lisent que le hash),
+        lit la clé privée dans TMO_SIGNING_KEY, écrit <fichier>.sig (signature base64) puis la
+        vérifie avec la clé publique embarquée.
 """
 
 from __future__ import annotations
 
 import base64
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -37,13 +40,23 @@ def keygen() -> None:
     print(_public_b64(key))
 
 
+def code_version() -> str:
+    source = Path(__file__).with_name("main.py").read_text(encoding="utf-8")
+    match = re.search(r'^__version__ = "(\d+\.\d+\.\d+)"$', source, re.M)
+    if match is None:
+        raise SystemExit("__version__ (X.Y.Z) introuvable dans main.py")
+    return match[1]
+
+
 def sign(sha256_path: Path, private_key_b64: str) -> Path:
     from core.updater import UPDATE_SIGNING_PUBLIC_KEY, verify_sha256_signature
 
     key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(private_key_b64.strip(), validate=True))
     if _public_b64(key) != UPDATE_SIGNING_PUBLIC_KEY:
         raise SystemExit("TMO_SIGNING_KEY ne correspond pas à UPDATE_SIGNING_PUBLIC_KEY (core/updater.py)")
-    data = sha256_path.read_bytes()
+    digest, name = sha256_path.read_text(encoding="ascii").split()
+    data = f"{digest}  {name}  {code_version()}".encode("ascii")
+    sha256_path.write_bytes(data)
     sig = base64.b64encode(key.sign(data))
     if not verify_sha256_signature(data, sig, UPDATE_SIGNING_PUBLIC_KEY):
         raise SystemExit("signature produite invalide")

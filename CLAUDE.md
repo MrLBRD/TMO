@@ -13,7 +13,8 @@ core/
   storage.py         — Gestion fichiers : chemins, nettoyage rétention, espace disque
   config.py          — Chargement/sauvegarde config JSON, surcharge par variables d'env
   logging_setup.py   — RotatingFileHandler (1 MB × 3 backups, tmo.log)
-  updater.py         — Mise à jour automatique via GitHub Releases (signature ed25519 du .sha256, puis SHA256 de TMO_Setup.exe)
+  updater.py         — Mise à jour automatique via GitHub Releases (signature ed25519 du .sha256, version signée plus récente,
+                        puis SHA256 de TMO_Setup.exe)
   site_link.py       — Client signé TMO → WCBM (`wcbm-tmo/v1`) : HMAC + horodatage croissant, réponses signées vérifiées,
                         HTTPS seul, jamais de redirection, 1 requête à la fois ≥ 1 s ; secret du poste chiffré par DPAPI
   video_jobs.py      — Vidéo de préparation à la demande : relève (démarrage puis 2 min, 15 min après 3 échecs),
@@ -117,7 +118,8 @@ git commit -m "chore: bump version to X.Y.Z"
 git tag vX.Y.Z
 git push origin main && git push origin vX.Y.Z
 # GitHub Actions crée automatiquement la release avec TMO_Setup.exe, TMO_Setup.exe.sha256
-# et TMO_Setup.exe.sha256.sig (signé avec le secret TMO_SIGNING_KEY, voir release_signing.py)
+# et TMO_Setup.exe.sha256.sig (signé avec le secret TMO_SIGNING_KEY, voir release_signing.py).
+# Tag refusé s'il n'est pas sur main ou s'il diffère de `__version__` : pousser main d'abord.
 ```
 
 # Configuration
@@ -152,7 +154,7 @@ Toutes les clés sont surchargeables par variables d'environnement `TMO_*`.
 - **Dead man's switch** : si `max_recording_minutes > 0`, un dialogue de confirmation apparaît à l'expiration — l'enregistrement s'arrête automatiquement après 60s sans réponse
 - **Espace disque** : alerte rouge < 2 Go, orange < 10 Go ; la rétention se nettoie au démarrage et à chaque sauvegarde de config
 - **Extension Chrome** : installée en mode non-packagé (dossier `chrome_extension/`) — l'utilisateur doit la recharger manuellement après une mise à jour de l'app
-- **Intégrité des mises à jour** : la CI publie `TMO_Setup.exe.sha256` et sa signature ed25519 `TMO_Setup.exe.sha256.sig` (secret `TMO_SIGNING_KEY`) ; `download_update()` refuse tout installateur sans signature valide pour `UPDATE_SIGNING_PUBLIC_KEY` ou dont le SHA256 diffère, télécharge dans un dossier `mkdtemp` ; hôte final (redirections) contrôlé, taille plafonnée. Mise à jour automatique (`prepare_update`, au lancement puis toutes les 24 h, EXE seulement) : installateur lancé au clic « Installer » (refusé pendant un enregistrement) ou à la fermeture, après revérification du hash par `run_installer` Changer de clé = nouvelle clé publique dans `core/updater.py` + nouveau secret, dans la même release
+- **Intégrité des mises à jour** : la CI publie `TMO_Setup.exe.sha256` et sa signature ed25519 `TMO_Setup.exe.sha256.sig` (secret `TMO_SIGNING_KEY`) ; `download_update()` refuse tout installateur sans signature valide pour `UPDATE_SIGNING_PUBLIC_KEY`, dont la version signée (3e mot du `.sha256`) manque, diffère du tag ou n'est pas plus récente, ou dont le SHA256 diffère, télécharge dans un dossier `mkdtemp` ; hôte final (redirections) contrôlé, taille plafonnée. Mise à jour automatique (`prepare_update`, au lancement puis toutes les 24 h, EXE seulement) : installateur lancé au clic « Installer » (refusé pendant un enregistrement) ou à la fermeture, après revérification du hash par `run_installer` Changer de clé = nouvelle clé publique dans `core/updater.py` + nouveau secret, dans la même release
 - **Dépendances épinglées** : `requirements.in` liste les dépendances directes (runtime + build + CI) ; `requirements.txt` est le lock haché généré par `uv pip compile requirements.in --universal --python-version 3.12 --generate-hashes -o requirements.txt`, installé partout avec `pip install --require-hashes -r requirements.txt` ; `pip-audit` bloque la CI ; toutes les actions GitHub sont épinglées par SHA complet
 - **Scan des produits** : actif seulement si l'URL du site et la clé du poste sont présentes ; un code de 8 à 14 chiffres pendant un enregistrement est un scan produit, jamais une commande ; il part au site (un envoi à la fois, dans l'ordre) et TMO n'affiche rien (overlay inchangé : refus d'Arnaud du 17/12/2026, le verdict va sur la page de la commande) ; informe sans jamais bloquer la vidéo ni l'impression
 - **QR scanner** : `_qr_available` n'est mis à `False` qu'après `_QR_ERROR_THRESHOLD` (10) exceptions consécutives — un succès remet le compteur à zéro

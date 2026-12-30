@@ -212,7 +212,11 @@ def prepare_update(current_version: str, notify=None) -> tuple[str | None, str]:
     if notify:  # le téléchargement (~90 Mo) prend du temps : l'opérateur doit voir qu'il a lieu
         notify(f"Téléchargement de la mise à jour v{info.latest_version}…")
     ok, result = download_update(
-        info.download_url or "", sha256_url=info.sha256_url, signature_url=info.signature_url
+        info.download_url or "",
+        version=info.latest_version or "",
+        current_version=current_version,
+        sha256_url=info.sha256_url,
+        signature_url=info.signature_url,
     )
     if not ok:
         return None, f"Mise à jour v{info.latest_version} non installée : {result}"
@@ -239,6 +243,9 @@ def _fetch_small(url: str, timeout: float = 10.0, max_bytes: int = 4096) -> byte
 
 def download_update(
     download_url: str,
+    *,
+    version: str,
+    current_version: str,
     progress_callback: Callable[[int, int], None] | None = None,
     timeout: float = 60.0,
     sha256_url: str | None = None,
@@ -249,6 +256,9 @@ def download_update(
 
     Le .sha256 doit porter une signature ed25519 valide (clé embarquée) et
     l'installateur doit correspondre à ce hash ; sinon rien n'est conservé.
+    La version y est signée aussi : elle doit être celle de la release (`version`, un nom de
+    tag que rien ne protège) et dépasser la version installée. Un ancien installateur signé,
+    republié sous un numéro plus grand, est donc refusé.
 
     Returns:
         Tuple of (success, path_or_error_message)
@@ -270,9 +280,13 @@ def download_update(
         return False, "Signature de la mise à jour invalide, installation refusée"
 
     try:
-        expected_hash = sha256_bytes.decode("ascii").strip().split()[0].lower()
-    except Exception:
-        return False, "Fichier de hash illisible"
+        expected_hash, _name, signed_version = sha256_bytes.decode("ascii").lower().split()
+    except ValueError:
+        log.error("update_signed_version_missing")
+        return False, "Version absente du fichier signé, installation refusée"
+    if signed_version != version or not is_newer_version(current_version, signed_version):
+        log.error("update_version_refused signed=%s release=%s current=%s", signed_version, version, current_version)
+        return False, f"Le fichier signé est celui de la version {signed_version}, installation refusée"
 
     # Dossier à nom aléatoire (mkdtemp) : pas de nom prévisible dans %TEMP%.
     temp_dir = tempfile.mkdtemp(prefix="tmo_update_")
