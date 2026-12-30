@@ -51,7 +51,9 @@ jobs:
         run: pytest tests/ -v
 
       - name: Audit dependencies (pip-audit, bloquant)
-        run: pip-audit -r requirements.txt --require-hashes --disable-pip
+        # GHSA-rr9w-vmjp-9cg9 (Pillow, ImageMath) : jamais appelé par TMO, pas encore de version corrigée au 30/12/2026.
+        # shortcut: exception à retirer dès que Pillow > 13.0.0 est publié.
+        run: pip-audit -r requirements.txt --require-hashes --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9
 
   build:
     needs: test
