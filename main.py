@@ -1298,8 +1298,8 @@ class TmoApp(ctk.CTk):
         self._update_silent: bool = True  # à la fermeture : sans assistant
 
         # Voyant de la vidéo à la demande (texte seul, couleur selon l'état)
-        self.video_label = ctk.CTkLabel(bottom, text="", anchor="w", text_color="#9ca3af")
-        self.video_label.grid(row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 12))
+        self.video_status_label = ctk.CTkLabel(bottom, text="", anchor="w", text_color="#9ca3af")
+        self.video_status_label.grid(row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 12))
         self._video_events: queue.Queue[Callable[[], None]] = queue.Queue()
         self._pairing = False
         # Avertissement de la 2e caméra (débranchée) : la 1re continue de filmer.
@@ -1422,11 +1422,15 @@ class TmoApp(ctk.CTk):
             try:
                 # Downscale first, then draw overlays on the small frame: cheaper
                 # than compositing at capture resolution, and off the QR-scan path.
-                resized = cv2.resize(frame, (DISPLAY_WIDTH, DISPLAY_HEIGHT))
+                # Réduite à la place restante : plus haute que sa zone, « REC » (en haut) serait coupé.
+                room = int(self.video_label.winfo_height() / ctk.ScalingTracker.get_widget_scaling(self))
+                height = max(90, min(DISPLAY_HEIGHT, room))
+                size = (height * DISPLAY_WIDTH // DISPLAY_HEIGHT, height)
+                resized = cv2.resize(frame, size)
                 resized = self.recorder.decorate_display_frame(resized)
                 rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
                 img = Image.fromarray(rgb)
-                self._photo = CTkImage(light_image=img, dark_image=img, size=(DISPLAY_WIDTH, DISPLAY_HEIGHT))
+                self._photo = CTkImage(light_image=img, dark_image=img, size=size)
                 self.video_label.configure(image=self._photo)
             except Exception:
                 pass
@@ -1823,7 +1827,7 @@ class TmoApp(ctk.CTk):
 
     def _set_video_status(self, level: str, text: str) -> None:
         colors = {"ok": "#10b981", "info": "#9ca3af", "warn": "#f59e0b", "error": "#ef4444"}
-        self.video_label.configure(text=text, text_color=colors.get(level, "#9ca3af"))
+        self.video_status_label.configure(text=text, text_color=colors.get(level, "#9ca3af"))
 
     def _make_site_link(self) -> SiteLink | None:
         """Appelé par le thread vidéo. None : poste pas (ou plus) associé."""
